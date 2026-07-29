@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Environment files — never commit real secrets.
+# The *.example templates are intentionally tracked.
+.env
+.env.local
+.env.*
+!.env.example
+!.env.prod.example
+
+# Build output
+dist/
+.next/
+out/
+.swc/
+
+# Test output
+coverage/
+
+# Expo / React Native
+.expo/
+android/.gradle/
+android/app/build/
+
+# Misc
+*.log
+.DS_Store
+Thumbs.db
+
+# Uploaded storefront photos — runtime data, backed by a Docker volume
+uploads/

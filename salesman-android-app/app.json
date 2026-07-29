@@ -1,0 +1,50 @@
+{
+  "expo": {
+    "name": "Salesman App",
+    "slug": "salesman-app",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "backgroundColor": "#6366f1"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Track your location for merchant reporting",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Background location tracking for real-time updates"
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#6366f1"
+      },
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE_LOCATION"
+      ],
+      "package": "com.salesman.tracker"
+    },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Salesman App to use your location for merchant reporting.",
+          "locationAlwaysPermission": "Allow Salesman App to track your location in the background."
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "749079a6-d709-4407-a651-f93a3f185520"
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+services:
+  # ─── Merchant Website (Next.js) ───────────────────────────────────────
+  frontend:
+    build:
+      context: ./merchant-website
+      target: dev
+    container_name: salesman-tracker-frontend-dev
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: development
+      # Browser-side axios calls reach the backend via the exposed host port
+      NEXT_PUBLIC_API_URL: http://localhost:5000/api
+      # Live maps (dashboard tracking + the client location picker).
+      # Set NEXT_PUBLIC_MAPBOX_TOKEN in the root .env — hardcoding "" here used
+      # to win over that file and leave the maps permanently disabled.
+      NEXT_PUBLIC_MAPBOX_TOKEN: "${NEXT_PUBLIC_MAPBOX_TOKEN:-}"
+    volumes:
+      # Mount entire project so Next.js hot-reload picks up all changes
+      - ./merchant-website:/app
+      # Keep node_modules isolated from the host
+      - /app/node_modules
+      # Persist the .next build cache across restarts for faster dev
+      - next-cache:/app/.next
+    depends_on:
+      - backend
+
+volumes:
+  next-cache:
+    driver: local

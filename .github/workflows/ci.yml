@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-audit:
+    name: Lint & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install backend dependencies
+        working-directory: backend-server
+        run: npm ci
+
+      - name: Install frontend dependencies
+        working-directory: merchant-website
+        run: npm ci
+
+      - name: Run ESLint (frontend)
+        working-directory: merchant-website
+        run: npm run lint -- --max-warnings 50
+
+      - name: npm audit (backend)
+        working-directory: backend-server
+        run: npm audit --audit-level=high || echo "⚠️  High-severity vulnerabilities found — review manually"
+        continue-on-error: true
+
+      - name: npm audit (frontend)
+        working-directory: merchant-website
+        run: npm audit --audit-level=high || echo "⚠️  High-severity vulnerabilities found — review manually"
+        continue-on-error: true
+
+  backend-tests:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-server
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend-server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests with coverage
+        run: npm test
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-coverage
+          path: backend-server/coverage/
+          retention-days: 7
+
+  frontend-tests:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: merchant-website
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: merchant-website/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run component tests
+        run: npm test
+        env:
+          CI: true
+
+      - name: Build Next.js app
+        run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:5000/api
+
+  android-tests:
+    name: Android App Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: salesman-android-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: salesman-android-app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+        env:
+          CI: true
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Gitleaks (secret scanning)
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+
+      - name: Run Trivy vulnerability scanner (backend image)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: 'backend-server/'
+          format: 'table'
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+        continue-on-error: true
+
+      - name: Run Trivy vulnerability scanner (frontend image)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: 'merchant-website/'
+          format: 'table'
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+        continue-on-error: true

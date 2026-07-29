@@ -1,0 +1,137 @@
+# ─── Production Docker Compose ──────────────────────────────────────────
+#
+# Usage:
+#   Create a .env file at the project root with your secrets, then run:
+#     docker compose -p salesman-prod -f docker-compose.prod.yml up -d --build
+#
+# Note the explicit `-p salesman-prod`. Without a project name Compose derives
+# one from the directory, which is the same name the dev stack uses. Container
+# names and the pgdata volume are suffixed -prod / -dev for the same reason:
+# running prod after dev must not silently reuse the dev database.
+#
+# Required .env variables (create .env from the template below):
+#   JWT_SECRET=<a-strong-random-secret>
+#   DATABASE_URL=postgresql://postgres:postgres@db:5432/salesman_tracker
+#   NEXT_PUBLIC_MAPBOX_TOKEN=<your-mapbox-token>   # optional for maps
+#
+# Full .env template:
+#   JWT_SECRET=your-strong-secret-here
+#   DATABASE_URL=postgresql://postgres:postgres@db:5432/salesman_tracker
+#   POSTGRES_PASSWORD=postgres
+#   CORS_ORIGIN=https://yourdomain.com
+#   NEXT_PUBLIC_API_URL=https://api.yourdomain.com/api
+#   NEXT_PUBLIC_MAPBOX_TOKEN=pk.your-mapbox-token
+#   BACKEND_PORT=5000
+#   FRONTEND_PORT=3000
+
+# ─── Services ───────────────────────────────────────────────────────────
+services:
+
+  # ─── PostgreSQL ───────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: salesman-tracker-db-prod
+    restart: always
+    # ⚠️ Security: Do NOT expose port 5432 to the host in production.
+    # The backend connects via the internal Docker network.
+    # Uncomment only if you need direct DB access from your host:
+    # ports:
+    #   - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production — set it in .env}"
+      POSTGRES_DB: salesman_tracker
+    volumes:
+      - pgdata-prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── Backend API ──────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend-server
+      target: production
+    image: salesman-tracker-backend:production
+    container_name: salesman-tracker-backend-prod
+    restart: always
+    ports:
+      - "${BACKEND_PORT:-5000}:5000"
+    environment:
+      NODE_ENV: production
+      PORT: "5000"
+      # Database connection (internal Docker network)
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL is required in production - set it in your .env file}"
+      # ⚠️ REQUIRED: Set a strong random secret in .env
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is required - set it in your .env file}"
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      # CORS: comma-separated allowed origins (e.g. https://app.com,https://admin.com)
+      CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:3000}"
+    volumes:
+      # Storefront photos. Without this the images vanish on every deploy.
+      # NOTE: a local volume is single-host — move to object storage before
+      # running more than one backend replica, or each will hold different files.
+      - uploads-prod:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Uses CMD-SHELL because Alpine's BusyBox wget doesn't support --spider
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:5000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── Merchant Website (Next.js) ───────────────────────────────────────
+  frontend:
+    build:
+      context: ./merchant-website
+      target: production
+      args:
+        # ⚠️ NEXT_PUBLIC_* vars are inlined at build time — rebuild if these change
+        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-http://localhost:5000/api}"
+        NEXT_PUBLIC_MAPBOX_TOKEN: ${NEXT_PUBLIC_MAPBOX_TOKEN:-}
+    image: salesman-tracker-frontend:production
+    container_name: salesman-tracker-frontend-prod
+    restart: always
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: 1
+    depends_on:
+      backend:
+        condition: service_started
+    healthcheck:
+      # Uses CMD-SHELL because Alpine's BusyBox wget doesn't support --spider
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:3000/ || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# ─── Volumes ────────────────────────────────────────────────────────────
+volumes:
+  pgdata-prod:
+    driver: local
+  uploads-prod:
+    driver: local

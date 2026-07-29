@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+.swc/
+
+# Environment — .env.example is intentionally tracked
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Test output
+coverage/
+
+# Misc
+*.log
+.DS_Store

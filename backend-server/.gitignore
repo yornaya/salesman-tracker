@@ -1,0 +1,8 @@
+node_modules/
+.env
+dist/
+*.log
+coverage/
+
+# Uploaded storefront photos — runtime data, backed by a Docker volume
+uploads/
