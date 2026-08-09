@@ -101,7 +101,6 @@ export default function LocationLogOverlay({ livePings = [], onPingClick }) {
       for (const p of incoming) {
         const existing = next.find((s) => s.employee_id === p.employeeId);
         if (existing) {
-          existing.ping_count += 1;
           existing.last_timestamp = p.timestamp || new Date().toISOString();
           existing.is_tracking = true;
         } else {
@@ -109,7 +108,6 @@ export default function LocationLogOverlay({ livePings = [], onPingClick }) {
           next.push({
             employee_id: p.employeeId,
             employee_name: p.employeeName,
-            ping_count: 1,
             last_timestamp: p.timestamp || new Date().toISOString(),
             is_tracking: true,
           });
@@ -180,7 +178,6 @@ export default function LocationLogOverlay({ livePings = [], onPingClick }) {
     return 'var(--gray-400)';
   }
 
-  const totalPings = salesmen.reduce((sum, s) => sum + s.ping_count, 0);
 
   // ─── Styles ──────────────────────────────────────────────────────────
   const toggleBtnStyle = {
@@ -249,7 +246,7 @@ export default function LocationLogOverlay({ livePings = [], onPingClick }) {
             <div style={{ fontSize: '0.72rem', color: 'var(--gray-500)' }}>
               {loading
                 ? 'Loading…'
-                : `${salesmen.length} salesman${salesmen.length === 1 ? '' : 'men'} · ${totalPings} ping${totalPings === 1 ? '' : 's'}`}
+                : `${salesmen.length} ${salesmen.length === 1 ? 'salesman' : 'salesmen'}`}
             </div>
           </div>
           <button
@@ -309,9 +306,6 @@ export default function LocationLogOverlay({ livePings = [], onPingClick }) {
                       overflow: 'hidden', textOverflow: 'ellipsis',
                     }}>
                       {s.employee_name || 'Unknown'}
-                    </span>
-                    <span style={{ fontSize: '0.68rem', color: 'var(--gray-400)', flexShrink: 0 }}>
-                      {s.ping_count}
                     </span>
                     <span style={{
                       fontSize: '0.68rem', flexShrink: 0, whiteSpace: 'nowrap',

@@ -66,7 +66,7 @@ starting together cannot both apply the same file.
 ```bash
 npm run dev     # auto-reload
 npm start       # production
-npm test        # 374 tests
+npm test        # 378 tests
 ```
 
 ## Operator scripts
@@ -114,6 +114,22 @@ against Have I Been Pwned using their k-anonymity range API — only the first
 five characters of the SHA-1 hash leave the process. The check fails open, so
 an outage at their end cannot stop someone changing a password.
 
+**Generated credentials.** A new salesman's password is 14 characters drawn
+with `crypto.randomInt` from a 58-symbol alphabet — 82 bits, or a keyspace of
+4.9 × 10²⁴. With a thousand salesmen the chance that *any* two share a password
+is around 1 in 10¹⁹.
+
+That is left as a probabilistic guarantee rather than an enforced uniqueness
+check, deliberately. bcrypt salts every hash, so checking would mean comparing
+each new password against every stored row — unbounded work on every create, to
+prevent something that will not happen. `tests/auth.test.js` pins the entropy,
+the alphabet and the use of a cryptographic source instead, so the argument
+cannot be weakened by accident.
+
+Employee codes are generated the same way but are only 6 symbols, so collisions
+*are* possible; the insert retries with a fresh code up to five times rather
+than surfacing a 500.
+
 **Login throttling.** Five free attempts per account, then a delay doubling
 from 30 seconds to a 15-minute ceiling, expiring on its own. Deliberately not a
 hard lock: this system has no support desk, so "locked until an administrator
@@ -137,7 +153,6 @@ signature that expires after 24 hours. The bucket must stay private under the
 | POST   | `/api/auth/merchant/login`            | —          | Merchant login                     |
 | PATCH  | `/api/auth/merchant/password`         | Merchant   | Change own password; returns a replacement token |
 | POST   | `/api/auth/employee/login`            | —          | Salesman login                     |
-| POST   | `/api/auth/employee/code`             | —          | Get own employee code              |
 | PATCH  | `/api/auth/employee/password`         | Employee   | Change own password                |
 | PUT    | `/api/auth/employee/profile`          | Employee   | Update own name/phone              |
 | POST   | `/api/auth/socket-token`              | Both       | 60-second token for the Socket.io handshake |

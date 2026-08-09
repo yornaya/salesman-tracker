@@ -9,7 +9,6 @@ import { useTheme } from '../context/ThemeContext';
 export const navigationRef = createNavigationContainerRef();
 
 import LoginScreen from '../screens/LoginScreen';
-import EmployeeCodeTab from '../screens/EmployeeCodeTab';
 import InventoryScreen from '../screens/InventoryScreen';
 import OrderScreen from '../screens/OrderScreen';
 import MyOrdersScreen from '../screens/MyOrdersScreen';
@@ -89,7 +88,6 @@ export default function AppNavigator({ isSignedIn = false }) {
         initialRouteName={isSignedIn ? 'MainTabs' : 'Login'}
       >
         <Stack.Screen name="Login" component={LoginScreen} />
-        <Stack.Screen name="EmployeeCode" component={EmployeeCodeTab} />
         <Stack.Screen name="MainTabs" component={MainTabs} />
       </Stack.Navigator>
     </NavigationContainer>

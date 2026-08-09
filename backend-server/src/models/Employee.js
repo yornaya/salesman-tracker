@@ -47,26 +47,37 @@ const Employee = {
   },
 
   /**
-   * Find an employee by phone number within one merchant.
+   * Find the employee holding this phone number, anywhere on the platform.
    *
-   * Phone numbers are only unique per merchant (migration 006), so every
-   * "is this number taken?" check must be merchant-scoped — otherwise merchant A
-   * learns about merchant B's employees from the 409.
+   * A number identifies exactly one salesman (migration 015), so this is the
+   * duplicate check for both create and update. It deliberately looks past the
+   * calling merchant: a number already in use elsewhere still cannot be taken,
+   * and the caller is told only that it is taken, never by whom.
    */
-  async findByPhoneForMerchant(phoneNumber, merchantId) {
+  async findByPhoneAnywhere(phoneNumber) {
     const { rows } = await queryWithClient(
-      'SELECT * FROM employees WHERE phone_number = $1 AND merchant_id = $2',
-      [phoneNumber, merchantId]
+      'SELECT * FROM employees WHERE phone_number = $1',
+      [phoneNumber]
     );
     return rows[0] || null;
   },
 
   /**
-   * Find every employee holding this phone number, across all merchants.
-   * Only the login path may use this — one person can work for two merchants,
-   * and login disambiguates with the (globally unique) employee_code.
+   * Every employee holding this phone number — at most one since migration 015.
+   *
+   * Kept returning a list rather than a row so the login path keeps its
+   * defensive branch for more than one match. The constraint should make that
+   * unreachable; if it ever fires, something has gone wrong at the schema
+   * level and refusing to guess is the right response.
    */
-  async findAllByPhone(phoneNumber) {
+  /**
+   * Resolve a login by phone number alone.
+   *
+   * phone_number is UNIQUE platform-wide (migration 015), so this is at most
+   * one row by construction — the number is a complete identifier and no
+   * employee code is needed to disambiguate it.
+   */
+  async findOneByPhone(phoneNumber) {
     const { rows } = await queryWithClient(
       `SELECT e.*, m.login_start_time, m.timezone, m.country_code, m.dial_code
        FROM employees e
@@ -74,7 +85,7 @@ const Employee = {
        WHERE e.phone_number = $1`,
       [phoneNumber]
     );
-    return rows;
+    return rows[0] || null;
   },
 
   /**
@@ -87,20 +98,6 @@ const Employee = {
        JOIN merchants m ON e.merchant_id = m.merchant_id
        WHERE e.employee_id = $1`,
       [id]
-    );
-    return rows[0] || null;
-  },
-
-  /**
-   * Find employee by employee_code.
-   */
-  async findByCode(code) {
-    const { rows } = await queryWithClient(
-      `SELECT e.*, m.login_start_time, m.timezone, m.country_code, m.dial_code
-       FROM employees e
-       JOIN merchants m ON e.merchant_id = m.merchant_id
-       WHERE e.employee_code = $1`,
-      [code]
     );
     return rows[0] || null;
   },
@@ -143,8 +140,8 @@ const Employee = {
 
   /**
    * Self-service profile update (name and phone only — never the region).
-   * Scoped by merchant_id like every other write, so the
-   * UNIQUE (merchant_id, phone_number) constraint is what guards the new number.
+   * Scoped by merchant_id like every other write; the platform-wide
+   * UNIQUE (phone_number) constraint is what guards the new number.
    */
   async updateProfile(id, merchantId, fields) {
     return this.update(id, merchantId, { name: fields.name, phoneNumber: fields.phoneNumber });

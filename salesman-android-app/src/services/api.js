@@ -103,18 +103,12 @@ api.interceptors.response.use(
 
 // ─── Auth ──────────────────────────────────────────────────────────────
 export const authAPI = {
-  // employeeCode is only needed when the same phone number is registered with
-  // more than one merchant (the server answers 409 requiresEmployeeCode).
-  login: (phoneNumber, password, employeeCode) =>
-    api.post('/auth/employee/login', {
-      phoneNumber,
-      password,
-      employeeCode: employeeCode || undefined,
-    }),
-  // POST and password-protected: the old GET /code/:phone leaked which numbers
-  // had accounts, and the code now disambiguates login.
-  getEmployeeCode: (phoneNumber, password) =>
-    api.post('/auth/employee/code', { phoneNumber, password }),
+  // A phone number identifies one salesman platform-wide, so the number and
+  // password are the whole credential. The employee code is an identifier the
+  // merchant uses to refer to someone — it is shown on the profile, not typed
+  // to sign in.
+  login: (phoneNumber, password) =>
+    api.post('/auth/employee/login', { phoneNumber, password }),
   changePassword: (data) =>
     api.patch('/auth/employee/password', data),
   updateProfile: (data) =>

@@ -13,7 +13,8 @@ const CODE_ATTEMPTS = 5;
  *
  * employee_code is UNIQUE NOT NULL and randomly generated, so a collision is
  * possible (rare, but it used to surface as a bare 500). Any *other* unique
- * violation — i.e. the (merchant_id, phone_number) constraint — is rethrown.
+ * violation — i.e. the phone_number constraint — is rethrown, because that one
+ * is the caller's mistake and retrying would not help.
  */
 async function createWithUniqueCode(fields) {
   for (let attempt = 1; attempt <= CODE_ATTEMPTS; attempt++) {
@@ -45,11 +46,12 @@ const employeeController = {
         return res.status(400).json({ error: phone.error });
       }
 
-      // Scoped to this merchant: a number belonging to a *different* merchant's
-      // employee is none of this merchant's business (migration 006).
-      const existing = await Employee.findByPhoneForMerchant(phone.phone, merchantId);
+      // Platform-wide: one phone number identifies one salesman (migration
+      // 015). The message says only that the number is taken — never by whom,
+      // which would leak another merchant's roster.
+      const existing = await Employee.findByPhoneAnywhere(phone.phone);
       if (existing) {
-        return res.status(409).json({ error: 'An employee with this phone number already exists.' });
+        return res.status(409).json({ error: 'This phone number is already registered to a salesman.' });
       }
 
       const plainPassword = generatePassword();
@@ -93,8 +95,10 @@ const employeeController = {
       });
     } catch (err) {
       console.error('Create employee error:', err.message);
+      // The pre-check above loses to a concurrent create; the constraint is
+      // what actually guarantees uniqueness, and this is where that surfaces.
       if (err.code === UNIQUE_VIOLATION) {
-        return res.status(409).json({ error: 'An employee with this phone number already exists.' });
+        return res.status(409).json({ error: 'This phone number is already registered to a salesman.' });
       }
       res.status(500).json({ error: 'Internal server error.' });
     }
@@ -147,10 +151,9 @@ const employeeController = {
         }
         normalisedPhone = phone.phone;
 
-        // Scoped: only a clash inside this merchant is a conflict.
-        const existing = await Employee.findByPhoneForMerchant(normalisedPhone, req.merchantId);
+        const existing = await Employee.findByPhoneAnywhere(normalisedPhone);
         if (existing && existing.employee_id !== req.params.id) {
-          return res.status(409).json({ error: 'Phone number already in use by another employee.' });
+          return res.status(409).json({ error: 'This phone number is already registered to a salesman.' });
         }
       }
 
@@ -170,7 +173,7 @@ const employeeController = {
     } catch (err) {
       console.error('Update employee error:', err.message);
       if (err.code === UNIQUE_VIOLATION) {
-        return res.status(409).json({ error: 'Phone number already in use by another employee.' });
+        return res.status(409).json({ error: 'This phone number is already registered to a salesman.' });
       }
       res.status(500).json({ error: 'Internal server error.' });
     }

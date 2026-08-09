@@ -6,32 +6,7 @@ const { lockState, nextFailureState, describeWait } = require('../utils/loginThr
 const { getCountry, DEFAULT_COUNTRY_CODE } = require('../utils/countries');
 const { toE164 } = require('../utils/phoneNumber');
 
-const INVALID_EMPLOYEE_CREDENTIALS = 'Invalid phone number, employee code, or password.';
-
-/**
- * Resolve the single employee a login attempt refers to.
- *
- * One person can work for two merchants (phone numbers are only unique per
- * merchant since migration 006), so when a phone matches several accounts the
- * caller must supply their employee_code to disambiguate.
- *
- * @returns {Promise<{ employee: object|null, ambiguous: boolean }>}
- */
-async function resolveLoginEmployee(phoneNumber, employeeCode) {
-  if (employeeCode) {
-    const employee = await Employee.findByCode(employeeCode.trim().toUpperCase());
-    // The code must belong to the phone number that was typed in.
-    if (!employee || employee.phone_number !== phoneNumber) {
-      return { employee: null, ambiguous: false };
-    }
-    return { employee, ambiguous: false };
-  }
-
-  const matches = await Employee.findAllByPhone(phoneNumber);
-  if (matches.length === 0) return { employee: null, ambiguous: false };
-  if (matches.length > 1) return { employee: null, ambiguous: true };
-  return { employee: matches[0], ambiguous: false };
-}
+const INVALID_EMPLOYEE_CREDENTIALS = 'Invalid phone number or password.';
 
 const authController = {
   // ─── MERCHANT REGISTER ───────────────────────────────────────────────
@@ -171,16 +146,14 @@ const authController = {
   // an attacker can't learn which numbers are registered-and-suspended.
   async loginEmployee(req, res) {
     try {
-      const { phoneNumber, password, employeeCode } = req.body;
+      const { phoneNumber, password } = req.body;
 
-      const { employee, ambiguous } = await resolveLoginEmployee(phoneNumber, employeeCode);
-
-      if (ambiguous) {
-        return res.status(409).json({
-          error: 'This phone number is registered with more than one business. Enter your employee code to continue.',
-          requiresEmployeeCode: true,
-        });
-      }
+      // A phone number belongs to exactly one salesman platform-wide
+      // (migration 015), so it is the whole identifier. employee_code is what
+      // the merchant calls someone by on the roster, not a credential — a
+      // field printed on a payslip is a poor secret, and accepting it here
+      // only ever gave people a second thing to lose.
+      const employee = await Employee.findOneByPhone(phoneNumber);
 
       if (!employee) {
         return res.status(401).json({ error: INVALID_EMPLOYEE_CREDENTIALS });
@@ -235,29 +208,6 @@ const authController = {
     }
   },
 
-  // ─── GET EMPLOYEE CODE ───────────────────────────────────────────────
-  // Requires the account password. The old unauthenticated GET returned the
-  // real code for registered numbers and null otherwise — an account-existence
-  // oracle, and now also a leak of the code that disambiguates login.
-  async getEmployeeCode(req, res) {
-    try {
-      const { phoneNumber, password } = req.body;
-
-      const matches = await Employee.findAllByPhone(phoneNumber);
-
-      for (const employee of matches) {
-        // eslint-disable-next-line no-await-in-loop -- at most a handful of rows
-        if (await comparePassword(password, employee.password_hash)) {
-          return res.json({ employeeCode: employee.employee_code });
-        }
-      }
-
-      res.status(401).json({ error: 'Invalid phone number or password.' });
-    } catch (err) {
-      console.error('Get employee code error:', err.message);
-      res.status(500).json({ error: 'Internal server error.' });
-    }
-  },
 
   // ─── CHANGE MERCHANT PASSWORD (requires auth + current password) ─────
   async changeMerchantPassword(req, res) {
@@ -354,10 +304,9 @@ const authController = {
         }
         normalisedPhone = result.phone;
 
-        // Only clashes *within the same merchant* matter — see migration 006.
-        const existing = await Employee.findByPhoneForMerchant(normalisedPhone, merchantId);
+        const existing = await Employee.findByPhoneAnywhere(normalisedPhone);
         if (existing && existing.employee_id !== employeeId) {
-          return res.status(409).json({ error: 'Phone number already in use by another employee.' });
+          return res.status(409).json({ error: 'This phone number is already registered to a salesman.' });
         }
       }
 

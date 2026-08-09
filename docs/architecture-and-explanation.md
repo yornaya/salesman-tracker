@@ -272,7 +272,6 @@ salesman-tracker-project/
 │   │   │   └── AppNavigator.js      # Navigation — Login → Tabs (Home, Inventory, Orders)
 │   │   ├── screens/
 │   │   │   ├── LoginScreen.js       # Login with phone + password
-│   │   │   ├── EmployeeCodeTab.js   # Look up employee code by phone number
 │   │   │   ├── MapScreen.js         # HOME TAB — map, Start/Stop, timer, stats, logout
 │   │   │   ├── InventoryScreen.js   # Browse/search products with stock levels
 │   │   │   ├── OrderScreen.js       # Place new order — multi-item, client details
@@ -350,7 +349,7 @@ The database has **7 domain tables** that store all the data, plus a
 1. **Cascade delete** — If you delete a merchant, all their employees, inventory, and orders are also deleted
 2. **Atomic stock deduction** — When an order is placed, the stock is deducted in the same database transaction. If there isn't enough stock, the entire order fails (no partial orders)
 3. **Time restriction** — Employees can only log in after the merchant's configured `login_start_time` (e.g., 8:00 AM)
-4. **Unique fields** — Merchant emails, employee phone numbers, and employee codes must all be unique
+4. **Unique fields** — Merchant emails, employee phone numbers and employee codes are each unique platform-wide
 
 ---
 
@@ -412,7 +411,6 @@ The database has **7 domain tables** that store all the data, plus a
 | `POST` | `/api/auth/merchant/register` | Anyone | Create a merchant account |
 | `POST` | `/api/auth/merchant/login` | Anyone | Merchant login → returns JWT token |
 | `POST` | `/api/auth/employee/login` | Anyone | Employee login → returns JWT token |
-| `POST` | `/api/auth/employee/code` | Anyone (phone + password) | Look up your own employee code |
 | `PATCH` | `/api/auth/merchant/password` | Merchant | Change own password |
 | `PATCH` | `/api/auth/employee/password` | Employee | Change own password |
 | `PUT` | `/api/auth/employee/profile` | Employee | Update own name/phone (not region) |
@@ -855,6 +853,29 @@ it catches what a rule cannot — "correct horse battery staple" is rejected at
 
 The check fails open. Refusing password changes during someone else's outage is
 the worse failure, since a change is often the response to an incident.
+
+### Generated credentials
+
+A salesman never chooses their first password: the merchant creates the account
+and the server generates one. It is 14 characters drawn with `crypto.randomInt`
+from a 58-symbol alphabet — 82 bits of entropy, a keyspace of 4.9 × 10²⁴.
+
+Could two salesmen be given the same password? In principle yes; in practice
+no. With a thousand salesmen the probability that any two collide is roughly
+1 in 10¹⁹, and `crypto.randomInt` is both cryptographically seeded and
+rejection-sampled, so the distribution is not skewed the way `% alphabet.length`
+would be.
+
+It is deliberately *not* enforced with a uniqueness check. bcrypt salts every
+hash, so there is no way to compare a candidate against stored passwords
+without bcrypt-comparing it against every employee row — unbounded work on
+every create, to prevent an event with probability around 1e-23. Tests pin the
+length, the alphabet and the source instead, so the property that makes the
+check unnecessary cannot be weakened without a failure.
+
+Employee codes are the same idea with a smaller budget: 6 symbols from a
+32-character alphabet, about 1.07 billion values. Collisions there are rare but
+real, so the insert retries with a fresh code up to five times.
 
 ### Login throttling
 

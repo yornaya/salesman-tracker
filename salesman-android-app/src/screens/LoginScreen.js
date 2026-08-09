@@ -33,9 +33,6 @@ export default function LoginScreen({ navigation }) {
   const [phoneNumber, setPhoneNumber] = useState('');
   const [countryCode, setCountryCode] = useState(DEFAULT_COUNTRY_CODE);
   const [password, setPassword] = useState('');
-  const [employeeCode, setEmployeeCode] = useState('');
-  // Only revealed when the server says this number belongs to several merchants.
-  const [needsEmployeeCode, setNeedsEmployeeCode] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const handleLogin = async () => {
@@ -43,14 +40,9 @@ export default function LoginScreen({ navigation }) {
       Alert.alert('Error', 'Please enter phone number and password');
       return;
     }
-    if (needsEmployeeCode && !employeeCode.trim()) {
-      Alert.alert('Error', 'Please enter your employee code');
-      return;
-    }
-
     setLoading(true);
     try {
-      const res = await authAPI.login(toE164(phoneNumber, countryCode), password, employeeCode.trim());
+      const res = await authAPI.login(toE164(phoneNumber, countryCode), password);
 
       const { token, employee } = res.data;
       const newEmployeeId = String(employee.id);
@@ -92,9 +84,6 @@ export default function LoginScreen({ navigation }) {
       });
     } catch (err) {
       const msg = err.response?.data?.error || err.message || 'Login failed. Check your credentials.';
-      if (err.response?.data?.requiresEmployeeCode) {
-        setNeedsEmployeeCode(true);
-      }
       Alert.alert('Login Failed', msg);
     } finally {
       setLoading(false);
@@ -136,24 +125,6 @@ export default function LoginScreen({ navigation }) {
             editable={!loading}
           />
 
-          {needsEmployeeCode && (
-            <>
-              <Text style={[styles.label, { color: colors.textSecondary }]}>Employee Code</Text>
-              <TextInput
-                style={[styles.input, { backgroundColor: colors.bgSecondary, borderColor: colors.border, color: colors.text }]}
-                value={employeeCode}
-                onChangeText={setEmployeeCode}
-                autoCapitalize="characters"
-                autoCorrect={false}
-                editable={!loading}
-              />
-              <Text style={[styles.hint, { color: colors.textMuted }]}>
-                This number is registered with more than one business — your
-                employee code tells us which account to sign in to.
-              </Text>
-            </>
-          )}
-
           <TouchableOpacity
             style={[styles.button, { backgroundColor: colors.primary }, loading && styles.buttonDisabled]}
             onPress={handleLogin}
@@ -164,13 +135,6 @@ export default function LoginScreen({ navigation }) {
             ) : (
               <Text style={styles.buttonText}>Sign In</Text>
             )}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.codeLink}
-            onPress={() => navigation.navigate('EmployeeCode')}
-          >
-            <Text style={[styles.codeLinkText, { color: colors.primary }]}>Forgot your employee code? Look it up</Text>
           </TouchableOpacity>
         </View>
       </ScrollView>
@@ -195,10 +159,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 8,
     paddingHorizontal: 14, paddingVertical: 12, fontSize: 16, color: '#0f172a',
   },
-  hint: { fontSize: 12, marginTop: 6, lineHeight: 17 },
   button: { backgroundColor: '#6366f1', borderRadius: 8, paddingVertical: 14, alignItems: 'center', marginTop: 24 },
   buttonDisabled: { opacity: 0.6 },
   buttonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  codeLink: { marginTop: 16, alignItems: 'center' },
-  codeLinkText: { color: '#6366f1', fontSize: 14 },
 });

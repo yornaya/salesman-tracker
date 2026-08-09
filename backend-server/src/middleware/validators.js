@@ -102,18 +102,8 @@ const loginEmployee = [
     .trim().notEmpty().withMessage('Phone number is required.'),
   body('password')
     .notEmpty().withMessage('Password is required.'),
-  // Only needed when the same number is registered with several merchants.
-  body('employeeCode')
-    .optional({ values: 'falsy' }).trim(),
-  validate,
-];
-
-// Looking up your own employee code requires proving you own the account.
-const getEmployeeCode = [
-  body('phoneNumber')
-    .trim().notEmpty().withMessage('Phone number is required.'),
-  body('password')
-    .notEmpty().withMessage('Password is required.'),
+  // No employeeCode: the number identifies the account. An older build that
+  // still sends one is not rejected for it — the field is simply ignored.
   validate,
 ];
 
@@ -617,7 +607,6 @@ module.exports = {
   registerMerchant,
   loginMerchant,
   loginEmployee,
-  getEmployeeCode,
   changePassword,
   // Clients
   createClient,

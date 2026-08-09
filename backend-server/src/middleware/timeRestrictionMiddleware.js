@@ -31,8 +31,8 @@ function localTimeString(timezone) {
  *
  * Supports two modes:
  * 1. After authentication: uses req.employeeId (set by authMiddleware)
- * 2. During login flow: looks up the employee by phoneNumber (+ employeeCode
- *    when the number belongs to more than one merchant)
+ * 2. During login flow: looks up the employee by phoneNumber, which identifies
+ *    one account platform-wide
  */
 async function enforceTimeRestriction(req, res, next) {
   try {
@@ -41,13 +41,11 @@ async function enforceTimeRestriction(req, res, next) {
 
     if (employeeId) {
       employee = await Employee.findById(employeeId);
-    } else if (req.body.employeeCode) {
-      employee = await Employee.findByCode(String(req.body.employeeCode).trim().toUpperCase());
     } else if (req.body.phoneNumber) {
-      const matches = await Employee.findAllByPhone(req.body.phoneNumber);
-      // Unknown or ambiguous — let the login controller produce the right error.
-      if (matches.length !== 1) return next();
-      employee = matches[0];
+      // Unknown number — let the login controller produce the right error
+      // rather than confirming here that the account does not exist.
+      employee = await Employee.findOneByPhone(req.body.phoneNumber);
+      if (!employee) return next();
     } else {
       return res.status(400).json({
         error: 'Employee identification is required. Provide employeeId or phoneNumber.',

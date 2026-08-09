@@ -33,7 +33,6 @@ payload below is identical either way — only who adds the header differs. See
 | Method | Endpoint                          | Auth      | Description                          |
 |--------|-----------------------------------|-----------|--------------------------------------|
 | POST   | `/api/auth/employee/login`        | —         | Employee login                       |
-| POST   | `/api/auth/employee/code`         | —         | Look up own employee code (phone + password) |
 | PATCH  | `/api/auth/employee/password`     | Employee  | Change own password                  |
 | PUT    | `/api/auth/employee/profile`      | Employee  | Update own name / phone (not region) |
 
@@ -270,14 +269,17 @@ credentials.
 
 ### Request Body
 
-`employeeCode` is optional and only needed when the same phone number is
-registered with more than one merchant.
+A phone number belongs to exactly one salesman platform-wide (migration 015),
+so the number and password are the whole credential. `employeeCode` is not
+part of signing in — it is how a merchant refers to a salesman on the roster,
+printed where anyone can read it, which makes it a poor secret. An
+`employeeCode` sent in the body is ignored rather than rejected, so an older
+app build in the field still signs in.
 
 ```json
 {
   "phoneNumber": "+919876543210",
-  "password": "generated-password",
-  "employeeCode": "SLM-A3F8K2"
+  "password": "generated-password"
 }
 ```
 
@@ -297,23 +299,11 @@ registered with more than one merchant.
 }
 ```
 
-### Error (409 — ambiguous phone number)
-
-Phone numbers are unique per merchant, so one number can belong to two accounts.
-Re-send the request with `employeeCode`.
-
-```json
-{
-  "error": "This phone number is registered with more than one business. Enter your employee code to continue.",
-  "requiresEmployeeCode": true
-}
-```
-
 ### Error (401 — bad credentials)
 
 ```json
 {
-  "error": "Invalid phone number, employee code, or password."
+  "error": "Invalid phone number or password."
 }
 ```
 
@@ -328,53 +318,19 @@ Re-send the request with `employeeCode`.
 
 ---
 
-## Employee Code Lookup
-
-**POST** `/api/auth/employee/code`
-
-Returns the caller's own employee code. Requires the account password: the
-previous unauthenticated `GET /code/:phoneNumber` returned the real code for
-registered numbers and `null` otherwise, which told anyone which phone numbers
-had accounts.
-
-Rate limited with the same budget as login.
-
-### Request Body
-
-```json
-{
-  "phoneNumber": "+919876543210",
-  "password": "the-account-password"
-}
-```
-
-### Response (200)
-
-```json
-{
-  "employeeCode": "SLM-A3F8K2"
-}
-```
-
-### Error (401)
-
-Identical for an unknown number and a wrong password — there is no oracle.
-
-```json
-{
-  "error": "Invalid phone number or password."
-}
-```
-
----
-
 ## Employees (Merchant only)
 
 ### Create Employee
 
 **POST** `/api/employees`
 
-Auto-generates an employee code and secure password.
+Auto-generates an employee code and a secure password. The password is 14
+characters from a 58-symbol alphabet drawn with `crypto.randomInt` — 82 bits —
+and is shown once, in this response, never again.
+
+`phoneNumber` is a national number; the country comes from the merchant's own
+record. It must not already belong to a salesman *anywhere on the platform*
+(migration 015).
 
 #### Request Body
 
@@ -404,6 +360,24 @@ Auto-generates an employee code and secure password.
   }
 }
 ```
+
+#### Error (409 — the number is taken)
+
+Returned whether the number belongs to one of your own salesmen or to another
+merchant's. The message is identical in both cases on purpose: saying *which*
+business already holds a number would turn this endpoint into a way to probe
+other merchants' rosters.
+
+```json
+{
+  "error": "This phone number is already registered to a salesman."
+}
+```
+
+The same 409 comes back from `PUT /api/employees/:id` when an edit would move a
+salesman onto a number someone else holds. A unique constraint backs both, so
+two merchants submitting the same number at the same moment get one 201 and one
+409 rather than a duplicate.
 
 ### List Employees
 

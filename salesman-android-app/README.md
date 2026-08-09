@@ -5,8 +5,9 @@ browsing and order placement.
 
 ## Features
 
-- 🔐 **Login** via phone number + password (plus employee code when one number serves two merchants)
-- 🔑 **Employee code lookup**
+- 🔐 **Login** via phone number + password — the number identifies one salesman
+  platform-wide, so nothing else is asked for. The employee code is an
+  identifier shown on the profile, not a credential
 - 📦 **Catalogue** — products, services and bundles, grouped by category
 - 🛒 **Order placement** — atomically reduces stock, optional remarks
 - 📋 **Order history**

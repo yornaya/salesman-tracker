@@ -6,7 +6,7 @@ that records which files in `backend-server/migrations/` have been applied.
 | Table | Added by |
 |---|---|
 | `merchants` | `001` (+ `timezone` in `007`, country/dial code in `008`, auth hardening in `014`) |
-| `employees` | `001` (+ per-merchant phone uniqueness in `006`, tracking state in `010`, geofence in `013`, auth hardening in `014`) |
+| `employees` | `001` (+ tracking state in `010`, geofence in `013`, auth hardening in `014`, platform-wide phone uniqueness in `015`) |
 | `location_logs` | `001` (+ `recorded_at` in `002`) |
 | `inventory` | `001` |
 | `orders` | `001` (+ `updated_at` in `004`, `client_id` in `009`, `remarks` in `011`) |
@@ -19,6 +19,9 @@ that records which files in `backend-server/migrations/` have been applied.
 | `order_item_components` | `012` |
 | `geofence_events` | `013_add_employee_geofence.sql` |
 | `audit_log` | `014_add_auth_hardening.sql` |
+
+`015_global_unique_employee_phone.sql` adds no table; it restores
+`UNIQUE (phone_number)` on `employees`.
 
 ## Table Structure
 
@@ -47,7 +50,7 @@ Every phone number stored under a merchant is composed as
 | employee_id     | UUID         | PK, DEFAULT gen_random_uuid()       |
 | merchant_id     | UUID         | FK → merchants(merchant_id) ON DELETE CASCADE |
 | name            | VARCHAR(255) | NOT NULL                            |
-| phone_number    | VARCHAR(20)  | NOT NULL, E.164 (e.g. `+919876543210`) — UNIQUE **per merchant**, see below |
+| phone_number    | VARCHAR(20)  | NOT NULL, E.164 (e.g. `+919876543210`) — UNIQUE **platform-wide**, see below |
 | password_hash   | VARCHAR(255) | NOT NULL                            |
 | employee_code   | VARCHAR(20)  | UNIQUE (globally), NOT NULL         |
 | status          | VARCHAR(20)  | DEFAULT 'active', CHECK IN ('active','suspended') |
@@ -67,8 +70,22 @@ Every phone number stored under a merchant is composed as
 **Constraint:** `employees_geofence_complete` — the three geofence columns are
 all set or all NULL. A half-set fence would never fire.
 
-**Constraint:** `UNIQUE (merchant_id, phone_number)` — the same person can be
-employed by two different merchants. Login disambiguates with `employee_code`.
+**Constraint:** `UNIQUE (phone_number)` (migration 015) — a phone number
+identifies exactly one salesman anywhere on the platform.
+
+Migration 006 had relaxed this to `UNIQUE (merchant_id, phone_number)` so one
+person could work for two merchants. That made a phone number an ambiguous
+login identifier: the server had to ask for an employee code to tell two rows
+apart, and the app grew a lookup to recover a forgotten code. Restoring the
+global constraint removes the ambiguity at its source — login resolves from the
+number alone, and the recovery path has nothing left to recover.
+
+The trade is deliberate: one person cannot be employed by two merchants under
+the same number. They would need a second number.
+
+The duplicate check in the controllers is therefore *not* merchant-scoped. It
+reports only that a number is taken, never by whom, so it cannot be used to
+enumerate another merchant's roster.
 
 **Indexes:** `idx_employees_merchant` ON (merchant_id) · `idx_employees_phone` ON (phone_number)
 
@@ -132,8 +149,10 @@ create or edit entries.
 | created_at    | TIMESTAMPTZ   | NOT NULL DEFAULT NOW()              |
 | updated_at    | TIMESTAMPTZ   | NOT NULL DEFAULT NOW()              |
 
-**Constraint:** `UNIQUE (merchant_id, phone_number)` — same reasoning as
-employees: two merchants may serve the same shop.
+**Constraint:** `UNIQUE (merchant_id, phone_number)` — deliberately *unlike*
+employees, which are unique platform-wide. Two merchants may serve the same
+shop, and a client is never a login identity, so there is no ambiguity to
+avoid.
 
 **Indexes:** `idx_clients_merchant` ON (merchant_id) ·
 `idx_clients_merchant_active` ON (merchant_id, is_active)

@@ -53,14 +53,44 @@ describe('the roster', () => {
     expect(screen.getByRole('button', { name: /Ravi/ })).toBeInTheDocument();
   });
 
-  test('shows each salesman ping count without loading their pings', async () => {
+  test('lists the roster without loading any pings', async () => {
     render(<LocationLogOverlay />);
     openPanel();
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*42/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /Asha/ })).toBeInTheDocument());
     // The roster alone must not pull anybody's pings — that is the point of
     // splitting the summary out.
     expect(locationAPI.getRecentPings).not.toHaveBeenCalled();
+  });
+
+  test('does not show ping counts', async () => {
+    render(<LocationLogOverlay />);
+    openPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Asha/ })).toBeInTheDocument());
+
+    // How many times a phone happened to report in is a property of the
+    // device, not the person; the last-seen time answers what the merchant is
+    // actually asking. The summary still carries ping_count, so this pins the
+    // decision rather than the absence of data.
+    expect(screen.getByRole('button', { name: /Asha/ })).not.toHaveTextContent('42');
+    expect(screen.getByRole('button', { name: /Ravi/ })).not.toHaveTextContent('7');
+    expect(screen.queryByText(/\d+ pings?/)).not.toBeInTheDocument();
+  });
+
+  test('counts salesmen without mangling the plural', async () => {
+    render(<LocationLogOverlay />);
+    openPanel();
+
+    // "salesman" pluralises by replacing the -man, not appending to it. The
+    // suffix trick that works for ping/pings rendered "2 salesmanmen".
+    await waitFor(() => expect(screen.getByText('2 salesmen')).toBeInTheDocument());
+
+    locationAPI.getPingSummary.mockResolvedValue({ data: { salesmen: [SUMMARY[0]] } });
+    render(<LocationLogOverlay />);
+    fireEvent.click(screen.getAllByRole('button', { name: /Location Log/i })[1]);
+
+    await waitFor(() => expect(screen.getByText('1 salesman')).toBeInTheDocument());
   });
 
   test('says so when nobody has pinged', async () => {
@@ -187,14 +217,22 @@ describe('live pings', () => {
     timestamp: new Date().toISOString(),
   });
 
-  test('bump the roster count even while collapsed', async () => {
+  test('freshen the roster line even while collapsed', async () => {
+    // Asha last reported ten minutes ago, so her row reads "10m ago" until a
+    // live ping lands. That timestamp is the whole point of the row now that
+    // the count is gone, so it has to move without reopening anything.
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    locationAPI.getPingSummary.mockResolvedValue({
+      data: { salesmen: [{ ...SUMMARY[0], last_timestamp: tenMinutesAgo }, SUMMARY[1]] },
+    });
+
     const { rerender } = render(<LocationLogOverlay livePings={[]} />);
     openPanel();
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*42/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*10m ago/ })).toBeInTheDocument());
 
     rerender(<LocationLogOverlay livePings={[livePing(1)]} />);
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*43/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*0s ago/ })).toBeInTheDocument());
     // Still no per-salesman fetch: the roster updated in place.
     expect(locationAPI.getRecentPings).not.toHaveBeenCalled();
   });
@@ -225,17 +263,21 @@ describe('live pings', () => {
     expect(locationAPI.getRecentPings).toHaveBeenCalledTimes(before);
   });
 
-  test('the same live ping is not counted twice', async () => {
+  test('the same live ping is not applied twice', async () => {
     const ping = livePing(1);
     const { rerender } = render(<LocationLogOverlay livePings={[]} />);
     openPanel();
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*42/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: /Asha/ })).toBeInTheDocument());
+
+    openSalesman('Asha');
+    await waitFor(() => expect(screen.getByText(/28\.6139, 77\.2090/)).toBeInTheDocument());
 
     rerender(<LocationLogOverlay livePings={[ping]} />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*43/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText(/12\.3400, 56\.7800/)).toHaveLength(1));
 
-    // A re-render with the same array must not re-apply it.
+    // A re-render with the same array must not re-apply it — lastSeenId is
+    // what stops one ping becoming two rows.
     rerender(<LocationLogOverlay livePings={[ping]} />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /Asha.*43/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText(/12\.3400, 56\.7800/)).toHaveLength(1));
   });
 });

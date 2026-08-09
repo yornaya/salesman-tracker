@@ -22,10 +22,6 @@ router.post('/merchant/login', authLimiter, validators.loginMerchant, authContro
 // POST /api/auth/employee/login
 router.post('/employee/login', authLimiter, validators.loginEmployee, enforceTimeRestriction, authController.loginEmployee);
 
-// POST /api/auth/employee/code — retrieve your own code (phone + password)
-// Verifies a password, so it gets the same brute-force budget as login.
-router.post('/employee/code', authLimiter, validators.getEmployeeCode, authController.getEmployeeCode);
-
 // POST /api/auth/socket-token — short-lived token for the Socket.io handshake
 router.post('/socket-token', authenticateBoth, authController.socketToken);
 

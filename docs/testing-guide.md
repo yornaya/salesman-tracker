@@ -22,7 +22,7 @@ else's uptime, and tells them the suite ran.
 
 ```bash
 cd backend-server
-npm test              # jest --coverage — 374 tests
+npm test              # jest --coverage — 378 tests
 npx jest --verbose    # no coverage report
 ```
 
@@ -64,7 +64,7 @@ SQL directly; everything else is best confirmed by running the stack
 
 ```bash
 cd merchant-website
-npm test        # 154 tests
+npm test        # 156 tests
 npm run lint    # eslint . — `next lint` was removed in Next 16
 ```
 
@@ -308,9 +308,13 @@ curl -X POST http://localhost:5000/api/orders \
 # Set loginStartTime to a future time and try logging in
 # Expected: 403 error with time restriction message
 
-# ─── Employee Code Lookup ─────────────────────────────────────
-# POST + password — the old unauthenticated GET leaked account existence
-curl -X POST http://localhost:5000/api/auth/employee/code   -H "Content-Type: application/json"   -d '{"phoneNumber":"+919876543210","password":"the-account-password"}'
+# ─── Phone numbers are unique platform-wide ───────────────────
+# Create a salesman under one merchant, then try the same number under
+# another. Expected: 409 both times, and the message never says which
+# merchant already holds it.
+curl -X POST http://localhost:5000/api/auth/employee/login   -H "Content-Type: application/json"   -d '{"phoneNumber":"+919876543210","password":"the-account-password"}'
+# Expected: 200 — the number resolves the account on its own, so no
+# employee code is needed.
 ```
 
 ---
@@ -428,12 +432,12 @@ npx expo start
 3. Log in with employee credentials from step 2
 
 ### Test flow:
-1. **Login** with phone + password
-2. **Employee code lookup** — enter phone to retrieve code
-3. **Browse inventory** — verify products from backend load
-4. **Place an order** — select products, enter client name, submit
-5. **View order history** — verify order appears with status
-6. **Enable background tracking** — toggle tracking on map tab
+1. **Login** with phone + password — there is no third field to fill in
+2. **Browse inventory** — verify products from backend load
+3. **Place an order** — select products, enter client name, submit
+4. **View order history** — verify order appears with status
+5. **Enable background tracking** — toggle tracking on map tab
+6. **Check the profile** — the employee code is shown there, as an identifier
 7. **Verify location reporting** — check backend logs or merchant dashboard
 
 ---

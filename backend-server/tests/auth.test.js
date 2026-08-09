@@ -107,6 +107,62 @@ describe('Employee Code Generation', () => {
     expect(pwd).toHaveLength(14);
   });
 
+  describe('generated passwords are not repeated between salesmen', () => {
+    // The concern is a merchant creating two salesmen who end up able to sign
+    // in as each other. Two things have to hold for that to be impossible in
+    // practice: the values must be drawn from a cryptographic source, and the
+    // keyspace must be far larger than any plausible number of salesmen.
+    //
+    // Deliberately NOT enforced by checking each new password against the
+    // stored ones. bcrypt salts every hash, so a check would mean comparing
+    // the candidate against every employee row — unbounded work, on every
+    // create, to prevent an event with probability around 1e-23. The entropy
+    // below is the guarantee; these tests are what stop it being weakened by
+    // accident.
+
+    test('no repeats across a large sample', () => {
+      const sample = new Set();
+      for (let i = 0; i < 20000; i++) sample.add(generatePassword());
+
+      expect(sample.size).toBe(20000);
+    });
+
+    test('the keyspace stays far beyond any real salesman count', () => {
+      const alphabet = new Set();
+      for (let i = 0; i < 5000; i++) {
+        for (const ch of generatePassword()) alphabet.add(ch);
+      }
+
+      const bits = Math.log2(alphabet.size ** generatePassword().length);
+      // 82 bits today. Anything under 60 means the length or the alphabet has
+      // been cut, and the argument above stops holding.
+      expect(bits).toBeGreaterThan(60);
+    });
+
+    test('drawn from a cryptographic source, not Math.random', () => {
+      const source = require('fs').readFileSync(
+        require.resolve('../src/utils/generateEmployeeCode'), 'utf8'
+      );
+
+      // randomInt also rejection-samples, so the distribution is not skewed
+      // the way `% alphabet.length` would be.
+      expect(source).toMatch(/crypto\.randomInt/);
+      expect(source).not.toMatch(/Math\.random/);
+    });
+
+    test('every position varies — no fixed prefix or padding', () => {
+      const perPosition = Array.from({ length: 14 }, () => new Set());
+      for (let i = 0; i < 500; i++) {
+        const pwd = generatePassword();
+        for (let j = 0; j < 14; j++) perPosition[j].add(pwd[j]);
+      }
+
+      // A generator that filled part of the string from something predictable
+      // would show up here as a position with almost no variety.
+      for (const seen of perPosition) expect(seen.size).toBeGreaterThan(20);
+    });
+  });
+
   test('generatePassword with custom length', () => {
     const pwd = generatePassword(12);
     expect(pwd).toHaveLength(12);

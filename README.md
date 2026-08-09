@@ -56,7 +56,7 @@ Android Keystore.
 - ⏰ **Time restrictions** — configure when salesmen may sign in
 
 ### Salesman Mobile App (Android)
-- 🔐 **Login** — phone number + password, with employee code when a number serves two merchants
+- 🔐 **Login** — phone number + password; the number identifies one salesman platform-wide
 - 📍 **Background tracking** — reports every 30 seconds, with an offline queue
 - 🧭 **Working-area alerts** — pinned notification and an on-screen warning when outside
 - ⏱️ **On-duty timer** — today and the past week, counted per calendar day
@@ -90,7 +90,7 @@ salesman-tracker-project/
 │   │   ├── middleware/          # Auth, rate limiting, validation, time restriction
 │   │   └── utils/
 │   │       └── storage/         # local | s3 drivers behind one interface
-│   └── tests/                   # 374 tests
+│   └── tests/                   # 378 tests
 │
 ├── merchant-website/            # Next.js merchant dashboard
 │   ├── pages/
@@ -100,7 +100,7 @@ salesman-tracker-project/
 │   ├── components/
 │   ├── lib/
 │   │   └── server/              # Server-only: session cookie, internal API URL
-│   └── __tests__/               # 154 tests
+│   └── __tests__/               # 156 tests
 │
 ├── salesman-android-app/        # React Native (Expo) app
 │   ├── src/

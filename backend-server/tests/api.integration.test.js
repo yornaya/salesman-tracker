@@ -278,8 +278,8 @@ describe('POST /api/auth/employee/login', () => {
 
   test('returns 401 when employee not found', async () => {
     // The route has timeRestriction middleware BEFORE loginEmployee.
-    // enforceTimeRestriction calls Employee.findByPhone if phoneNumber is in body.
-    // It finds nothing, calls next(), then loginEmployee calls findByPhone again.
+    // enforceTimeRestriction calls Employee.findOneByPhone if phoneNumber is in
+    // body. It finds nothing, calls next(), then loginEmployee looks again.
     mockQuery.mockResolvedValue({ rows: [], rowCount: 0 });
 
     const res = await request(app)
@@ -288,65 +288,78 @@ describe('POST /api/auth/employee/login', () => {
 
     expect(res.status).toBe(401);
   });
-});
 
-// =========================================================================
-//  AUTH — Employee Code Lookup
-// =========================================================================
-// The old unauthenticated GET /code/:phone answered with the real code for
-// registered numbers and null otherwise — an account-existence oracle. The
-// endpoint is now a password-checked POST.
-describe('POST /api/auth/employee/code', () => {
-  const bcrypt = require('bcryptjs');
-
-  test('requires a password', async () => {
-    const res = await request(app)
-      .post('/api/auth/employee/code')
-      .send({ phoneNumber: '+919876543210' });
-
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/password/i);
-  });
-
-  test('returns 401 — not a null code — for an unknown number', async () => {
-    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-
-    const res = await request(app)
-      .post('/api/auth/employee/code')
-      .send({ phoneNumber: '+919999999999', password: 'whatever12' });
-
-    expect(res.status).toBe(401);
-    expect(res.body.employeeCode).toBeUndefined();
-  });
-
-  test('returns 401 for a known number with the wrong password', async () => {
-    const hash = await bcrypt.hash('correct-password', 4);
-    mockQuery.mockResolvedValueOnce({
-      rows: [{ employee_code: 'SLM-A3F8K2', password_hash: hash }],
+  // Phone numbers are unique platform-wide (migration 015), so the number is a
+  // complete identifier. The old flow answered 409 requiresEmployeeCode when a
+  // number matched several merchants and made the app reveal a second field;
+  // that state is now unreachable, and these pin it shut. Without them, a
+  // future change that relaxed the constraint would quietly resurrect a login
+  // screen nobody tests.
+  test('a phone number alone is enough — never asks for an employee code', async () => {
+    const bcrypt = require('bcryptjs');
+    const password = 'salesman-password-1';
+    mockQuery.mockResolvedValue({
+      rows: [{
+        employee_id: 'employee-uuid-1',
+        merchant_id: 'merchant-uuid-1',
+        name: 'Solo',
+        phone_number: '+919876543210',
+        employee_code: 'SLM-ABC123',
+        password_hash: bcrypt.hashSync(password, 4),
+        status: 'active',
+        token_version: 0,
+        failed_login_attempts: 0,
+        lockout_until: null,
+        login_start_time: '00:00:00',
+        timezone: 'Asia/Kolkata',
+        country_code: 'IN',
+        dial_code: '+91',
+      }],
       rowCount: 1,
     });
 
     const res = await request(app)
-      .post('/api/auth/employee/code')
-      .send({ phoneNumber: '+919876543210', password: 'wrong-password' });
-
-    expect(res.status).toBe(401);
-  });
-
-  // Unknown number and wrong password are indistinguishable — no oracle.
-  test('returns the employee code for the right password', async () => {
-    const hash = await bcrypt.hash('correct-password', 4);
-    mockQuery.mockResolvedValueOnce({
-      rows: [{ employee_code: 'SLM-A3F8K2', password_hash: hash }],
-      rowCount: 1,
-    });
-
-    const res = await request(app)
-      .post('/api/auth/employee/code')
-      .send({ phoneNumber: '+919876543210', password: 'correct-password' });
+      .post('/api/auth/employee/login')
+      .send({ phoneNumber: '+919876543210', password });
 
     expect(res.status).toBe(200);
-    expect(res.body.employeeCode).toBe('SLM-A3F8K2');
+    expect(res.body).toHaveProperty('token');
+    expect(res.body.requiresEmployeeCode).toBeUndefined();
+  });
+
+  test('an employeeCode in the body is ignored, not rejected', async () => {
+    // The app no longer sends one, but a build still out in the field might.
+    // Rejecting it would lock those installs out over a field that is now
+    // decorative, so the login resolves on the phone number and pays the code
+    // no attention — here it is a code belonging to nobody.
+    const bcrypt = require('bcryptjs');
+    const password = 'salesman-password-2';
+    mockQuery.mockResolvedValue({
+      rows: [{
+        employee_id: 'employee-uuid-2',
+        merchant_id: 'merchant-uuid-1',
+        name: 'Old Build',
+        phone_number: '+919876543210',
+        employee_code: 'SLM-REAL01',
+        password_hash: bcrypt.hashSync(password, 4),
+        status: 'active',
+        token_version: 0,
+        failed_login_attempts: 0,
+        lockout_until: null,
+        login_start_time: '00:00:00',
+        timezone: 'Asia/Kolkata',
+        country_code: 'IN',
+        dial_code: '+91',
+      }],
+      rowCount: 1,
+    });
+
+    const res = await request(app)
+      .post('/api/auth/employee/login')
+      .send({ phoneNumber: '+919876543210', employeeCode: 'SLM-NOBODY', password });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveProperty('token');
   });
 });
 
@@ -475,7 +488,7 @@ describe('Employees API', () => {
       rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
       rowCount: 1,
     });
-    // Employee.findByPhone — already exists
+    // Employee.findByPhoneAnywhere — already exists
     mockQuery.mockResolvedValueOnce({
       rows: [{ employee_id: 'existing', phone_number: '+919876543210' }],
       rowCount: 1,
@@ -487,6 +500,55 @@ describe('Employees API', () => {
       .send({ name: 'Rahul', phoneNumber: '+919876543210' });
 
     expect(res.status).toBe(409);
+  });
+
+  test('POST /api/employees refuses a number held under a different merchant', async () => {
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
+      rowCount: 1,
+    });
+    // Held by someone else entirely. Before migration 015 this was allowed,
+    // which made a phone number an ambiguous login identifier.
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ employee_id: 'someone-elses', merchant_id: 'merchant-uuid-2', phone_number: '+919876543210' }],
+      rowCount: 1,
+    });
+
+    const res = await request(app)
+      .post('/api/employees')
+      .set(...authHeader)
+      .send({ name: 'Rahul', phoneNumber: '+919876543210' });
+
+    expect(res.status).toBe(409);
+    // Says the number is taken, never by whom — that would leak another
+    // merchant's roster to anyone able to guess phone numbers.
+    expect(res.body.error).toMatch(/already registered/i);
+    expect(res.body.error).not.toMatch(/merchant-uuid-2/);
+  });
+
+  test('POST /api/employees looks the number up platform-wide', async () => {
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
+      rowCount: 1,
+    });
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ employee_id: 'new', name: 'Rahul', phone_number: '+919876543210', employee_code: 'SLM-ABC123', status: 'active' }],
+      rowCount: 1,
+    });
+
+    await request(app)
+      .post('/api/employees')
+      .set(...authHeader)
+      .send({ name: 'Rahul', phoneNumber: '9876543210' });
+
+    const lookup = mockQuery.mock.calls.find(
+      ([sql]) => typeof sql === 'string' && /SELECT \* FROM employees WHERE phone_number/i.test(sql)
+    );
+    expect(lookup).toBeDefined();
+    // A merchant-scoped check would let the insert through and the platform
+    // constraint would then surface as a 500 rather than a 409.
+    expect(lookup[0]).not.toMatch(/merchant_id/);
   });
 
   test('PATCH /api/employees/:id/status returns 400 for invalid status', async () => {
@@ -2210,14 +2272,18 @@ describe('PUT /api/auth/employee/profile', () => {
       ([sql]) => typeof sql === 'string' && /SELECT \* FROM employees WHERE phone_number/i.test(sql)
     );
     expect(lookup).toBeDefined();
-    expect(lookup[0]).toMatch(/merchant_id/);
-    expect(lookup[1]).toContain('merchant-uuid-1');
+    // Deliberately NOT merchant-scoped: a number in use under another merchant
+    // must still be refused, or the platform-wide constraint would surface as
+    // a 500 instead of a 409.
+    expect(lookup[0]).not.toMatch(/merchant_id/);
+    expect(lookup[1]).toEqual(['+919999999999']);
   });
 
-  test('409s when the number is taken inside the same merchant', async () => {
+  test('409s when the number belongs to someone else, under any merchant', async () => {
     mockEmployeeAuth();
+    // A different merchant's salesman already holds it.
     mockQuery.mockResolvedValueOnce({
-      rows: [{ employee_id: 'some-other-employee', merchant_id: 'merchant-uuid-1' }],
+      rows: [{ employee_id: 'some-other-employee', merchant_id: 'merchant-uuid-2' }],
       rowCount: 1,
     });
 
@@ -2227,7 +2293,9 @@ describe('PUT /api/auth/employee/profile', () => {
       .send({ phoneNumber: '+919999999999' });
 
     expect(res.status).toBe(409);
-    expect(res.body.error).toMatch(/already in use/i);
+    expect(res.body.error).toMatch(/already registered/i);
+    // Never says whose — that would leak another merchant's roster.
+    expect(res.body.error).not.toMatch(/merchant-uuid-2/);
   });
 });
 
