@@ -1,22 +1,24 @@
 import axios from 'axios';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api';
-
+/**
+ * Same-origin, not the API directly.
+ *
+ * /api/backend/* is this app's own proxy: it reads the HttpOnly session cookie
+ * on the server and adds the Authorization header there. Nothing here attaches
+ * a token, because nothing here can read one — which is the point. An XSS on
+ * the dashboard can still call the API as the merchant, but it cannot lift a
+ * seven-day credential and use it elsewhere, later.
+ *
+ * The browser sends the cookie automatically because the request is
+ * same-origin, so there is no interceptor to keep in step with it.
+ */
 const api = axios.create({
-  baseURL: API_URL,
+  baseURL: '/api/backend',
   headers: {
     'Content-Type': 'application/json',
   },
-});
-
-// Attach token to every request
-api.interceptors.request.use((config) => {
-  const token = Cookies.get('merchant_token');
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
-  return config;
 });
 
 // Handle 401 errors globally
@@ -24,11 +26,14 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401) {
-      // Clear the profile cookie too — leaving merchant_data behind meant the
-      // next page load read a stale merchant record.
-      Cookies.remove('merchant_token');
+      // The session cookie is HttpOnly, so only the server can clear it. The
+      // readable ones go here; the logout route deals with the real one.
       Cookies.remove('merchant_data');
+      Cookies.remove(FLAG_COOKIE);
       if (typeof window !== 'undefined') {
+        // Not awaited: the redirect below is what matters, and a failed
+        // sign-out must not strand the user on a dead page.
+        fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
         window.location.href = '/login';
       }
     }
@@ -38,6 +43,21 @@ api.interceptors.response.use(
 
 // ─── Auth ──────────────────────────────────────────────────────────────
 export const authAPI = {
+  /**
+   * Sign in or register.
+   *
+   * Posts to this app's own route rather than through the proxy: that route
+   * has no session yet, and it is the thing that creates one. Pass
+   * `register: true` to take the registration path, which also signs in.
+   */
+  signIn: (data) => axios.post('/api/auth/login', data),
+
+  /** Sign out. Only the server can clear an HttpOnly cookie. */
+  signOut: () => axios.post('/api/auth/logout'),
+
+  /** A one-minute token for the Socket.io handshake. */
+  socketTicket: () => axios.post('/api/auth/socket-ticket'),
+
   register: (data) => api.post('/auth/merchant/register', data),
   login: (data) => api.post('/auth/merchant/login', data),
   changePassword: (data) => api.patch('/auth/merchant/password', data),
@@ -63,6 +83,35 @@ export const inventoryAPI = {
   remove: (id) => api.delete(`/inventory/${id}`),
 };
 
+// ─── Services ──────────────────────────────────────────────────────────
+// The labour half of the catalogue: priced, but with no stock to run out.
+export const serviceAPI = {
+  list: (params) => api.get('/services', { params }),
+  getById: (id) => api.get(`/services/${id}`),
+  create: (data) => api.post('/services', data),
+  update: (id, data) => api.put(`/services/${id}`, data),
+  setStatus: (id, isActive) => api.patch(`/services/${id}/status`, { isActive }),
+  remove: (id) => api.delete(`/services/${id}`),
+};
+
+// ─── Bundles ───────────────────────────────────────────────────────────
+// `components` is sent whole on update — omitting it leaves the contents
+// alone, sending it replaces them.
+export const bundleAPI = {
+  list: (params) => api.get('/bundles', { params }),
+  getById: (id) => api.get(`/bundles/${id}`),
+  create: (data) => api.post('/bundles', data),
+  update: (id, data) => api.put(`/bundles/${id}`, data),
+  setStatus: (id, isActive) => api.patch(`/bundles/${id}/status`, { isActive }),
+  remove: (id) => api.delete(`/bundles/${id}`),
+};
+
+// ─── Catalogue ─────────────────────────────────────────────────────────
+// Products, services and bundles in one list, already priced.
+export const catalogAPI = {
+  list: (params) => api.get('/catalog', { params }),
+};
+
 // ─── Clients ───────────────────────────────────────────────────────────
 // Create/update send multipart/form-data because of the storefront photo.
 // The Content-Type header is deliberately left unset so the browser adds the
@@ -80,6 +129,7 @@ export const clientAPI = {
 export const locationAPI = {
   getRecentPings: (params) => api.get('/locations/recent', { params }),
   getPingSummary: () => api.get('/locations/summary'),
+  getGeofenceEvents: () => api.get('/locations/geofence-events'),
 };
 
 // ─── Orders ────────────────────────────────────────────────────────────

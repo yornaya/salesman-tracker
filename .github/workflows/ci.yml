@@ -136,11 +136,28 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Gitleaks scans history, not just the tip. The default depth of 1
+          # leaves it one commit to look at, so a secret added in any earlier
+          # commit of a push would go unseen.
+          fetch-depth: 0
 
+      # The one scan here that blocks. A hit means a live credential is in a
+      # public repository and needs rotating — there is no version of that
+      # worth merging past, and unlike the advisory scanners below it has no
+      # standing backlog to wade through. Free for user-owned repositories;
+      # an organisation would need GITLEAKS_LICENSE here.
       - name: Run Gitleaks (secret scanning)
         uses: gitleaks/gitleaks-action@v2
-        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Advisory only, deliberately: these report on the dependency tree, where
+      # a HIGH is usually something unreachable in an upstream toolchain and
+      # the fix is a major upgrade. Blocking on that trains people to ignore a
+      # red build, which is what would make the gitleaks failure above easy to
+      # wave through too. `exit-code: 0` already makes these pass; the
+      # continue-on-error is there for a scanner that errors out on its own.
       - name: Run Trivy vulnerability scanner (backend image)
         uses: aquasecurity/trivy-action@master
         with:

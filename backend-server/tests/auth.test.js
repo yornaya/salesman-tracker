@@ -102,7 +102,9 @@ describe('Employee Code Generation', () => {
 
   test('generatePassword returns string of expected length', () => {
     const pwd = generatePassword();
-    expect(pwd).toHaveLength(10);
+    // 14 by default: a generated credential must clear the 12-character floor
+    // the merchant's own password has to, or it is the weakest in the system.
+    expect(pwd).toHaveLength(14);
   });
 
   test('generatePassword with custom length', () => {

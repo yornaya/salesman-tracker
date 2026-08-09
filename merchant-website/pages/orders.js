@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 import toast from 'react-hot-toast';
 import Layout from '../components/Layout';
 import Pagination from '../components/Pagination';
@@ -63,14 +64,9 @@ export default function OrdersPage() {
   // Delete confirm state
   const [deleteTarget, setDeleteTarget] = useState(null);
 
-  useEffect(() => {
-    if (!Cookies.get('merchant_token')) {
-      router.push('/login');
-      return;
-    }
-    fetchOrders();
-  }, []);
-
+  // Declared above the effect that calls it. Below, the effect closed over a
+  // `const` still in its temporal dead zone — legal only because effects run
+  // after render, and the same shape as a crash this project already had.
   const fetchOrders = async (p, f, searchTerm, sortOverride) => {
     try {
       const pg = p || page;
@@ -96,6 +92,15 @@ export default function OrdersPage() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!Cookies.get(FLAG_COOKIE)) {
+      router.push('/login');
+      return;
+    }
+    fetchOrders();
+  }, []);
+
 
   const handleStatusUpdate = async (orderId, newStatus) => {
     try {
@@ -561,7 +566,7 @@ export default function OrdersPage() {
               <tbody>
                 {(selectedOrder.items || []).map((item, idx) => (
                   <tr key={idx}>
-                    <td>{item.product_name || 'Product'}</td>
+                    <td>{item.item_name || 'Item'}</td>
                     <td>{item.quantity}</td>
                     <td>₹{parseFloat(item.unit_price).toFixed(2)}</td>
                     <td style={{ fontWeight: 500 }}>
@@ -658,7 +663,7 @@ export default function OrdersPage() {
               ) : (
                 editItems.map((item) => (
                   <div key={item.tempId} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.5rem' }}>
-                    <span style={{ flex: 1, fontSize: '0.9rem' }}>{item.product_name || 'Product'}</span>
+                    <span style={{ flex: 1, fontSize: '0.9rem' }}>{item.item_name || 'Item'}</span>
                     <span style={{ fontSize: '0.85rem', color: '#64748b' }}>×</span>
                     <input
                       type="number"

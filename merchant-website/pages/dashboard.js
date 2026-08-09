@@ -1,13 +1,33 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 import toast from 'react-hot-toast';
 import Layout from '../components/Layout';
 import MapView from '../components/MapView';
 import LocationLogOverlay from '../components/LocationLogOverlay';
-import { employeeAPI, orderAPI, inventoryAPI, clientAPI } from '../services/api';
-import { connectSocket, disconnectSocket, onLocationUpdate, onTrackingStopped } from '../services/socket';
+import { locationAPI, employeeAPI, orderAPI, inventoryAPI, clientAPI } from '../services/api';
+import {
+  connectSocket, disconnectSocket, onLocationUpdate, onTrackingStopped,
+  onGeofenceBreach, onGeofenceReturn,
+} from '../services/socket';
 import { colorForEmployee, CLIENT_COLOR } from '../lib/markerColors';
+
+/** Metres, read the way a person would say them. */
+function formatMetres(m) {
+  const n = Number(m) || 0;
+  return n >= 1000 ? `${(n / 1000).toFixed(1)} km` : `${Math.round(n)} m`;
+}
+
+/** How long since a breach opened. */
+function formatSince(iso) {
+  const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 1) return 'under a minute';
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem ? `${hrs}h ${rem}m` : `${hrs}h`;
+}
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -23,6 +43,8 @@ export default function DashboardPage() {
   const [flyToTarget, setFlyToTarget] = useState(null);
   // The past ping currently pinned to the map, if any.
   const [highlightPing, setHighlightPing] = useState(null);
+  // Salesmen currently outside their working area, keyed by employee id.
+  const [breaches, setBreaches] = useState({});
   const pingCounter = useRef(0);
   const merchantData = useRef(null);
 
@@ -43,6 +65,41 @@ export default function DashboardPage() {
       }));
     } catch (err) {
       // Silently fail — stats will update on next poll
+    }
+  }, []);
+
+  /**
+   * Salesmen currently outside their working area.
+   *
+   * Read from the server rather than accumulated from socket events alone: a
+   * breach that happened before this tab was opened — or while it was closed,
+   * or during a dropped socket — has no event to catch, and the merchant would
+   * see nothing at all. The server holds the open breaches, so the banner
+   * survives a refresh and is a standing reminder rather than a moment.
+   */
+  const fetchBreaches = useCallback(async () => {
+    try {
+      const res = await locationAPI.getGeofenceEvents();
+      const open = res.data.open || [];
+      setBreaches(
+        Object.fromEntries(
+          open.map((e) => [
+            e.employee_id,
+            {
+              employeeId: e.employee_id,
+              employeeName: e.employee_name,
+              latitude: e.latitude,
+              longitude: e.longitude,
+              distanceM: e.distance_m,
+              radiusM: e.radius_m,
+              overshootM: Math.max(0, (e.distance_m || 0) - (e.radius_m || 0)),
+              since: e.started_at,
+            },
+          ])
+        )
+      );
+    } catch {
+      // Non-critical: the live socket events still populate the banner.
     }
   }, []);
 
@@ -69,7 +126,7 @@ export default function DashboardPage() {
 
   // ─── Auth check & initial load ───────────────────────────────────────
   useEffect(() => {
-    const token = Cookies.get('merchant_token');
+    const token = Cookies.get(FLAG_COOKIE);
     if (!token) {
       router.push('/login');
       return;
@@ -84,7 +141,8 @@ export default function DashboardPage() {
     fetchLocations();
     fetchStats();
     fetchClients();
-  }, [router, fetchLocations, fetchStats, fetchClients]);
+    fetchBreaches();
+  }, [router, fetchLocations, fetchStats, fetchClients, fetchBreaches]);
 
   // ─── Socket.io: real-time location updates ───────────────────────────
   useEffect(() => {
@@ -94,19 +152,23 @@ export default function DashboardPage() {
       return;
     }
 
-    // Connect to Socket.io
-    const socket = connectSocket(merchant.id);
+    // Connecting is asynchronous now: the handshake needs a short-lived ticket
+    // fetched from the server, because the real token lives in an HttpOnly
+    // cookie the page cannot read.
+    //
+    // The effect can therefore be torn down before the socket exists. `live`
+    // guards that: a dashboard unmounted mid-handshake must not leave a
+    // connection behind, and must not report status for one either.
+    let live = true;
+    let socket = null;
+    const subscriptions = [];
 
-    // Update connection status
     const onConnect = () => setSocketStatus('connected');
     const onDisconnect = () => setSocketStatus('disconnected');
     const onError = () => setSocketStatus('error');
 
-    socket.on('connect', onConnect);
-    socket.on('disconnect', onDisconnect);
-    socket.on('connect_error', onError);
-
     // Subscribe to live location updates
+    const subscribeAll = () => {
     const unsubscribe = onLocationUpdate((data) => {
       // data: { employeeId, employeeName, latitude, longitude, timestamp }
       // ── Feed into the location log overlay ──
@@ -142,16 +204,75 @@ export default function DashboardPage() {
       setLocations((prev) => prev.filter((loc) => loc.employee_id !== data.employeeId));
     });
 
+    // ── Geofence ──
+    // Duration rather than a dismissible banner: these arrive rarely (on the
+    // crossing, then at most once per quiet period), so they should be hard to
+    // miss without needing to be cleared.
+    const unsubscribeBreach = onGeofenceBreach((data) => {
+      const overshoot = data.overshootM >= 1000
+        ? `${(data.overshootM / 1000).toFixed(1)} km`
+        : `${data.overshootM} m`;
+      toast.error(
+        `${data.employeeName} has left their working area — ${overshoot} outside`,
+        { duration: 8000, icon: '📍' }
+      );
+      setBreaches((prev) => ({
+        ...prev,
+        // Keep the original crossing time if this is a repeat alert for
+        // someone already flagged, so 'out for 20 min' does not reset.
+        [data.employeeId]: { ...data, since: prev[data.employeeId]?.since || data.timestamp },
+      }));
+    });
+
+    const unsubscribeReturn = onGeofenceReturn((data) => {
+      toast.success(`${data.employeeName} is back inside their working area`, { duration: 5000 });
+      setBreaches((prev) => {
+        const next = { ...prev };
+        delete next[data.employeeId];
+        return next;
+      });
+    });
+
+      subscriptions.push(unsubscribe, unsubscribeStopped, unsubscribeBreach, unsubscribeReturn);
+    };
+
+    connectSocket(merchant.id).then((connected) => {
+      if (!connected) {
+        // No ticket, or the handshake was refused. The dashboard still polls,
+        // so it stays usable — the pins just stop being live.
+        setSocketStatus('error');
+        return;
+      }
+      if (!live) {
+        // Unmounted while the ticket was in flight.
+        disconnectSocket();
+        return;
+      }
+
+      socket = connected;
+      socket.on('connect', onConnect);
+      socket.on('disconnect', onDisconnect);
+      socket.on('connect_error', onError);
+      subscribeAll();
+    });
+
     // Cleanup on unmount
     return () => {
-      unsubscribe();
-      unsubscribeStopped();
-      socket.off('connect', onConnect);
-      socket.off('disconnect', onDisconnect);
-      socket.off('connect_error', onError);
+      live = false;
+      subscriptions.forEach((off) => off());
+      if (socket) {
+        socket.off('connect', onConnect);
+        socket.off('disconnect', onDisconnect);
+        socket.off('connect_error', onError);
+      }
       disconnectSocket();
     };
   }, []);
+
+  // Sorted longest-out first, so the most urgent case is read first.
+  const outOfArea = Object.values(breaches).sort(
+    (a, b) => new Date(a.since || 0) - new Date(b.since || 0)
+  );
 
   // ─── Background polling for locations (fallback) + stats ─────────────
   useEffect(() => {
@@ -159,12 +280,16 @@ export default function DashboardPage() {
     const statsInterval = setInterval(fetchStats, 60000);
     // Poll locations every 2 minutes as fallback (in case socket drops)
     const locInterval = setInterval(fetchLocations, 120000);
+    // Reconcile the out-of-area list against the server. A missed 'returned'
+    // event would otherwise leave someone flagged indefinitely.
+    const breachInterval = setInterval(fetchBreaches, 60000);
 
     return () => {
       clearInterval(statsInterval);
       clearInterval(locInterval);
+      clearInterval(breachInterval);
     };
-  }, [fetchLocations, fetchStats]);
+  }, [fetchLocations, fetchStats, fetchBreaches]);
 
   if (loading) {
     return (
@@ -182,6 +307,85 @@ export default function DashboardPage() {
       <p className="text-gray-500" style={{ marginBottom: '1.5rem' }}>
         Real-time overview of your sales force and business
       </p>
+
+      {/* Anyone currently outside their working area.
+          Rendered from server state, so it survives a refresh and is a
+          standing reminder rather than a toast that scrolls away. */}
+      {outOfArea.length > 0 && (
+        <div
+          role="alert"
+          aria-live="polite"
+          style={{
+            marginBottom: '1rem',
+            border: '1px solid #fecaca',
+            borderLeft: '4px solid #dc2626',
+            borderRadius: 8,
+            background: '#fef2f2',
+            overflow: 'hidden',
+          }}
+        >
+          <div style={{
+            display: 'flex', alignItems: 'center', gap: '0.6rem',
+            padding: '0.7rem 1rem 0.4rem',
+          }}>
+            {/* Pulses so it reads as live, not as a stale notice. */}
+            <span style={{
+              width: 10, height: 10, borderRadius: '50%', background: '#dc2626',
+              flexShrink: 0, animation: 'breachPulse 1.6s ease-in-out infinite',
+            }} />
+            <strong style={{ color: '#b91c1c', fontSize: '0.9rem' }}>
+              {/* The plural changes the stem — appending to "salesman" would
+                  give "salesmanmen". */}
+              {outOfArea.length} {outOfArea.length === 1 ? 'salesman' : 'salesmen'}
+              {' '}outside their working area
+            </strong>
+          </div>
+
+          <div style={{ padding: '0 1rem 0.75rem' }}>
+            {outOfArea.map((b) => (
+              <div
+                key={b.employeeId}
+                style={{
+                  display: 'flex', alignItems: 'center', flexWrap: 'wrap',
+                  gap: '0.5rem', padding: '0.35rem 0',
+                  borderTop: '1px solid #fee2e2',
+                }}
+              >
+                <span style={{ fontWeight: 600, color: '#7f1d1d', fontSize: '0.85rem' }}>
+                  {b.employeeName}
+                </span>
+                <span style={{ fontSize: '0.8rem', color: '#b91c1c' }}>
+                  {formatMetres(b.overshootM)} beyond a {formatMetres(b.radiusM)} area
+                </span>
+                {b.since && (
+                  <span style={{ fontSize: '0.78rem', color: '#9f1239' }}>
+                    · out for {formatSince(b.since)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFlyToTarget({ lat: parseFloat(b.latitude), lng: parseFloat(b.longitude) })}
+                  style={{
+                    marginLeft: 'auto', background: '#dc2626', color: '#fff',
+                    border: 'none', borderRadius: 6, padding: '0.25rem 0.7rem',
+                    fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer',
+                  }}
+                >
+                  Show on map
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <style jsx>{`
+            @keyframes breachPulse {
+              0%, 100% { opacity: 1; transform: scale(1); }
+              50%      { opacity: 0.45; transform: scale(0.82); }
+            }
+          `}</style>
+        </div>
+      )}
+
 
       {/* Connection Status */}
       <div

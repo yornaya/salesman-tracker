@@ -1,5 +1,6 @@
 const { body, param, query, validationResult } = require('express-validator');
 const { isSupportedCountry, COUNTRIES } = require('../utils/countries');
+const { isBreached } = require('../utils/breachedPassword');
 
 const SUPPORTED_COUNTRY_CODES = COUNTRIES.map((c) => c.code).join(', ');
 
@@ -22,7 +23,31 @@ function validate(req, res, next) {
 
 // Single source of truth for the password rule — the web and mobile clients
 // mirror this value so they can't disagree with the server.
-const MIN_PASSWORD_LENGTH = 8;
+//
+// 12, not 8. Length is the part of a password that actually resists guessing,
+// and this account is a whole tenant's data. Deliberately no complexity rule
+// to go with it: NIST 800-63B dropped mandatory symbols and mixed case years
+// ago, because they push people toward predictable substitutions — "Password"
+// becomes "P@ssw0rd!" — for almost no gain. The breach check below is what
+// replaced them.
+const MIN_PASSWORD_LENGTH = 12;
+
+/**
+ * Reject passwords that already appear in a public breach corpus.
+ *
+ * Attached to registration and to every password change. Shared here rather
+ * than repeated so the two can't drift.
+ */
+const notBreached = (field) =>
+  body(field).custom(async (value) => {
+    const { breached, count } = await isBreached(value);
+    if (breached) {
+      throw new Error(
+        `This password has appeared in ${count.toLocaleString('en-IN')} known data breaches. Please choose a different one.`
+      );
+    }
+    return true;
+  });
 
 /**
  * Reject anything Intl doesn't recognise as an IANA timezone, so
@@ -44,7 +69,11 @@ const registerMerchant = [
     .trim().isEmail().withMessage('A valid email is required.'),
   body('password')
     .isLength({ min: MIN_PASSWORD_LENGTH })
-    .withMessage(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`),
+    .withMessage(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`)
+    // bail() so a password that fails on length never costs an outbound
+    // request, and the shorter, clearer message is the one returned.
+    .bail(),
+  notBreached('password'),
   body('loginStartTime')
     .optional({ values: 'falsy' })
     .matches(/^\d{2}:\d{2}$/).withMessage('loginStartTime must be in HH:MM format.'),
@@ -90,6 +119,40 @@ const getEmployeeCode = [
 
 // ─── Employees ────────────────────────────────────────────────────────
 
+/**
+ * The optional working area a salesman must stay inside.
+ *
+ * Sent whole or not at all: `null` clears the fence, omitting it leaves it
+ * alone. The three parts are validated together because a centre without a
+ * radius is a fence that can never fire.
+ */
+const geofenceRules = [
+  body('geofence')
+    .optional({ nullable: true })
+    .custom((g) => {
+      if (g === null) return true;
+      if (typeof g !== 'object' || Array.isArray(g)) {
+        throw new Error('Geofence must be a centre and a radius.');
+      }
+      const { latitude, longitude, radiusM } = g;
+      if (latitude == null || longitude == null || radiusM == null) {
+        throw new Error('Pick a centre on the map and set a radius.');
+      }
+      if (!(latitude >= -90 && latitude <= 90)) {
+        throw new Error('Geofence latitude must be between -90 and 90.');
+      }
+      if (!(longitude >= -180 && longitude <= 180)) {
+        throw new Error('Geofence longitude must be between -180 and 180.');
+      }
+      // Below ~50m a fence is inside GPS noise and would alert constantly;
+      // above 200km it is not a working area.
+      if (!Number.isInteger(radiusM) || radiusM < 50 || radiusM > 200000) {
+        throw new Error('Geofence radius must be a whole number between 50 and 200000 metres.');
+      }
+      return true;
+    }),
+];
+
 const createEmployee = [
   body('name')
     .trim().notEmpty().withMessage('Employee name is required.'),
@@ -98,6 +161,7 @@ const createEmployee = [
   body('assignedRegion')
     .optional({ values: 'falsy' })
     .trim(),
+  ...geofenceRules,
   validate,
 ];
 
@@ -155,6 +219,7 @@ const updateEmployee = [
     .optional().trim().notEmpty().withMessage('Phone number cannot be empty.'),
   body('assignedRegion')
     .optional({ values: 'falsy' }).trim(),
+  ...geofenceRules,
   validate,
 ];
 
@@ -223,6 +288,152 @@ const clientById = [
 /** Long enough for a real note, short enough to keep list payloads sane. */
 const MAX_REMARKS = 500;
 
+/**
+ * Bounds on an order's shape.
+ *
+ * MAX_ORDER_LINES: every line is a round trip inside one open transaction, so
+ * an unbounded list lets any signed-in salesman hold a write transaction open
+ * for as long as they like. 200 is well past any real order and matches the
+ * page size the pickers already fetch.
+ *
+ * MAX_LINE_QUANTITY: quantity is an INT column. With only a floor, 2147483647
+ * was accepted and stored, and anything past it overflowed into a 500 instead
+ * of a rejection.
+ */
+const MAX_ORDER_LINES = 200;
+const MAX_LINE_QUANTITY = 100000;
+
+/** A bundle is a kit, not a catalogue. */
+const MAX_BUNDLE_COMPONENTS = 100;
+
+// ─── Services ─────────────────────────────────────────────────────────
+
+const createService = [
+  body('serviceName')
+    .trim().notEmpty().withMessage('Service name is required.'),
+  body('price')
+    .isFloat({ min: 0 }).withMessage('Price must be a positive number.'),
+  // Indicative labour time. Optional, but zero minutes is not a duration.
+  body('durationMinutes')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1 }).withMessage('Duration must be at least 1 minute.'),
+  body('category').optional({ values: 'falsy' }).trim(),
+  body('description')
+    .optional({ values: 'falsy' }).trim()
+    .isLength({ max: 1000 }).withMessage('Description cannot exceed 1000 characters.'),
+  validate,
+];
+
+const updateService = [
+  param('id').isUUID('all').withMessage('Invalid service ID.'),
+  body('serviceName')
+    .optional().trim().notEmpty().withMessage('Service name cannot be empty.'),
+  body('price')
+    .optional().isFloat({ min: 0 }).withMessage('Price must be a positive number.'),
+  body('durationMinutes')
+    .optional({ nullable: true, values: 'falsy' })
+    .isInt({ min: 1 }).withMessage('Duration must be at least 1 minute.'),
+  body('category').optional({ values: 'falsy' }).trim(),
+  body('description')
+    .optional({ values: 'falsy' }).trim()
+    .isLength({ max: 1000 }).withMessage('Description cannot exceed 1000 characters.'),
+  validate,
+];
+
+const setServiceStatus = [
+  param('id').isUUID('all').withMessage('Invalid service ID.'),
+  body('isActive').isBoolean().withMessage('isActive must be true or false.'),
+  validate,
+];
+
+const serviceById = [
+  param('id').isUUID('all').withMessage('Invalid service ID.'),
+  validate,
+];
+
+// ─── Bundles ──────────────────────────────────────────────────────────
+
+const PRICING_MODES = ['discount_percent', 'discount_flat', 'fixed_price'];
+
+/**
+ * The number belonging to the chosen mode must be present. The database
+ * enforces this too, but a 400 naming the field beats a constraint violation.
+ */
+const pricingForMode = (optional) => [
+  body('pricingMode')
+    [optional ? 'optional' : 'exists']()
+    .isIn(PRICING_MODES).withMessage('Pricing must be a percentage discount, a flat discount, or a fixed price.'),
+  body('discountPercent')
+    .if(body('pricingMode').equals('discount_percent'))
+    .isFloat({ min: 0, max: 100 }).withMessage('Discount must be between 0 and 100 percent.'),
+  body('discountFlat')
+    .if(body('pricingMode').equals('discount_flat'))
+    .isFloat({ min: 0 }).withMessage('Discount must be a positive amount.'),
+  body('fixedPrice')
+    .if(body('pricingMode').equals('fixed_price'))
+    .isFloat({ min: 0 }).withMessage('Bundle price must be a positive amount.'),
+];
+
+const componentRules = [
+  body('components')
+    .isArray({ min: 1, max: MAX_BUNDLE_COMPONENTS })
+    .withMessage(`A bundle needs between 1 and ${MAX_BUNDLE_COMPONENTS} products or services in it.`),
+  body('components.*.kind')
+    .isIn(['product', 'service']).withMessage('A bundle can only contain products and services.'),
+  body('components.*.id')
+    .isUUID('all').withMessage('Invalid item ID in the bundle.'),
+  body('components.*.quantity')
+    .optional().isInt({ min: 1, max: MAX_LINE_QUANTITY })
+    .withMessage(`Each item needs a quantity between 1 and ${MAX_LINE_QUANTITY}.`),
+];
+
+const createBundle = [
+  body('bundleName')
+    .trim().notEmpty().withMessage('Bundle name is required.'),
+  body('category').optional({ values: 'falsy' }).trim(),
+  body('description')
+    .optional({ values: 'falsy' }).trim()
+    .isLength({ max: 1000 }).withMessage('Description cannot exceed 1000 characters.'),
+  ...pricingForMode(false),
+  ...componentRules,
+  validate,
+];
+
+const updateBundle = [
+  param('id').isUUID('all').withMessage('Invalid bundle ID.'),
+  body('bundleName')
+    .optional().trim().notEmpty().withMessage('Bundle name cannot be empty.'),
+  body('category').optional({ values: 'falsy' }).trim(),
+  body('description')
+    .optional({ values: 'falsy' }).trim()
+    .isLength({ max: 1000 }).withMessage('Description cannot exceed 1000 characters.'),
+  ...pricingForMode(true),
+  // Omitting components leaves the contents alone; sending them replaces all.
+  body('components')
+    .optional()
+    .isArray({ min: 1, max: MAX_BUNDLE_COMPONENTS })
+    .withMessage(`A bundle needs between 1 and ${MAX_BUNDLE_COMPONENTS} products or services in it.`),
+  body('components.*.kind')
+    .optional().isIn(['product', 'service']).withMessage('A bundle can only contain products and services.'),
+  body('components.*.id')
+    .optional().isUUID('all').withMessage('Invalid item ID in the bundle.'),
+  body('components.*.quantity')
+    .optional().isInt({ min: 1, max: MAX_LINE_QUANTITY })
+    .withMessage(`Each item needs a quantity between 1 and ${MAX_LINE_QUANTITY}.`),
+  validate,
+];
+
+const setBundleStatus = [
+  param('id').isUUID('all').withMessage('Invalid bundle ID.'),
+  body('isActive').isBoolean().withMessage('isActive must be true or false.'),
+  validate,
+];
+
+const bundleById = [
+  param('id').isUUID('all').withMessage('Invalid bundle ID.'),
+  validate,
+];
+
 const placeOrder = [
   // Salesmen order against the merchant's vetted client book — they cannot
   // type client details of their own.
@@ -230,11 +441,24 @@ const placeOrder = [
     .notEmpty().withMessage('Select a client for this order.')
     .isUUID('all').withMessage('Invalid client ID.'),
   body('items')
-    .isArray({ min: 1 }).withMessage('At least one item is required.'),
-  body('items.*.productId')
-    .trim().notEmpty().withMessage('Product ID is required for each item.'),
+    .isArray({ min: 1, max: MAX_ORDER_LINES })
+    .withMessage(`An order must have between 1 and ${MAX_ORDER_LINES} items.`),
+  // A line is a product, a service or a bundle. `kind`/`id` is the current
+  // shape; `productId` alone is the original product-only shape, still
+  // accepted so an older app build keeps working.
+  body('items.*.kind')
+    .optional()
+    .isIn(['product', 'service', 'bundle'])
+    .withMessage('Each item must be a product, a service or a bundle.'),
+  body('items.*')
+    .custom((item) => {
+      const id = item && (item.id || item.productId || item.serviceId || item.bundleId);
+      if (!id) throw new Error('Every item must name a product, service or bundle.');
+      return true;
+    }),
   body('items.*.quantity')
-    .isInt({ min: 1 }).withMessage('Quantity must be at least 1 for each item.'),
+    .isInt({ min: 1, max: MAX_LINE_QUANTITY })
+    .withMessage(`Quantity must be between 1 and ${MAX_LINE_QUANTITY} for each item.`),
   // Optional note from the salesman. Bounded so a runaway paste cannot bloat
   // every order list response that carries it.
   body('remarks')
@@ -260,11 +484,22 @@ const updateOrder = [
   // list wholesale, so an empty array would silently strip the order bare.
   body('items')
     .optional()
-    .isArray({ min: 1 }).withMessage('Items must be a non-empty array.'),
-  body('items.*.productId')
-    .optional().trim().notEmpty().withMessage('Product ID is required for each item.'),
+    .isArray({ min: 1, max: MAX_ORDER_LINES })
+    .withMessage(`An order must have between 1 and ${MAX_ORDER_LINES} items.`),
+  body('items.*.kind')
+    .optional()
+    .isIn(['product', 'service', 'bundle'])
+    .withMessage('Each item must be a product, a service or a bundle.'),
+  body('items.*')
+    .optional()
+    .custom((item) => {
+      const id = item && (item.id || item.productId || item.serviceId || item.bundleId);
+      if (!id) throw new Error('Every item must name a product, service or bundle.');
+      return true;
+    }),
   body('items.*.quantity')
-    .optional().isInt({ min: 1 }).withMessage('Quantity must be at least 1 for each item.'),
+    .optional().isInt({ min: 1, max: MAX_LINE_QUANTITY })
+    .withMessage(`Quantity must be between 1 and ${MAX_LINE_QUANTITY} for each item.`),
   body('remarks')
     .optional({ nullable: true })
     .trim()
@@ -311,7 +546,20 @@ const changePassword = [
     .notEmpty().withMessage('Current password is required.'),
   body('newPassword')
     .isLength({ min: MIN_PASSWORD_LENGTH })
-    .withMessage(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`),
+    .withMessage(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`)
+    .bail(),
+  notBreached('newPassword'),
+  validate,
+];
+
+const listAuditLog = [
+  query('action')
+    .optional({ values: 'falsy' })
+    .isIn(Object.values(require('../models/AuditLog').ACTIONS))
+    .withMessage('Unknown audit action.'),
+  query('entityId')
+    .optional({ values: 'falsy' })
+    .isUUID('all').withMessage('Invalid entity ID.'),
   validate,
 ];
 
@@ -382,7 +630,17 @@ module.exports = {
   updateEmployeeStatus,
   deleteEmployee,
   resetEmployeePassword,
+  listAuditLog,
   getEmployeeById,
+  // Catalogue
+  createService,
+  updateService,
+  setServiceStatus,
+  serviceById,
+  createBundle,
+  updateBundle,
+  setBundleStatus,
+  bundleById,
   // Inventory
   createProduct,
   updateProduct,

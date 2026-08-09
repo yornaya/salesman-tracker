@@ -3,6 +3,7 @@ const { hashPassword } = require('../utils/hashPassword');
 const { generateEmployeeCode, generatePassword } = require('../utils/generateEmployeeCode');
 const { parsePagination, paginatedResponse } = require('../utils/pagination');
 const { toE164 } = require('../utils/phoneNumber');
+const { auditFromRequest, ACTIONS } = require('../utils/audit');
 
 const UNIQUE_VIOLATION = '23505';
 const CODE_ATTEMPTS = 5;
@@ -34,7 +35,7 @@ const employeeController = {
   // ─── CREATE EMPLOYEE (merchant only) ─────────────────────────────────
   async create(req, res) {
     try {
-      const { name, phoneNumber, assignedRegion } = req.body;
+      const { name, phoneNumber, assignedRegion, geofence } = req.body;
       const merchantId = req.merchantId;
 
       // The dashboard sends a national number; the country code comes from the
@@ -60,6 +61,11 @@ const employeeController = {
         phoneNumber: phone.phone,
         passwordHash,
         assignedRegion,
+        // Optional working area. Sent as { latitude, longitude, radiusM };
+        // omitted or null means this salesman is not fenced.
+        geofenceLatitude: geofence ? geofence.latitude : null,
+        geofenceLongitude: geofence ? geofence.longitude : null,
+        geofenceRadiusM: geofence ? geofence.radiusM : null,
       });
 
       res.status(201).json({
@@ -71,6 +77,15 @@ const employeeController = {
           employeeCode: employee.employee_code,
           assignedRegion: employee.assigned_region,
           status: employee.status,
+          // Echoed back so the form can confirm the area it just drew, rather
+          // than the merchant having to reopen the salesman to check.
+          geofence: employee.geofence_radius_m
+            ? {
+                latitude: parseFloat(employee.geofence_latitude),
+                longitude: parseFloat(employee.geofence_longitude),
+                radiusM: employee.geofence_radius_m,
+              }
+            : null,
         },
         credentials: {
           password: plainPassword,
@@ -122,7 +137,7 @@ const employeeController = {
   // ─── UPDATE EMPLOYEE ─────────────────────────────────────────────────
   async update(req, res) {
     try {
-      const { name, phoneNumber, assignedRegion } = req.body;
+      const { name, phoneNumber, assignedRegion, geofence } = req.body;
 
       let normalisedPhone;
       if (phoneNumber) {
@@ -143,6 +158,8 @@ const employeeController = {
         name,
         phoneNumber: normalisedPhone,
         assignedRegion,
+        // Omitted leaves the working area alone; null clears it.
+        geofence,
       });
 
       if (!employee) {
@@ -171,6 +188,14 @@ const employeeController = {
         return res.status(404).json({ error: 'Employee not found.' });
       }
 
+      await auditFromRequest(req, {
+        action: status === 'active' ? ACTIONS.EMPLOYEE_ACTIVATE : ACTIONS.EMPLOYEE_SUSPEND,
+        entityType: 'employee',
+        entityId: updated.employee_id,
+        entityLabel: updated.name,
+        details: { status },
+      });
+
       res.json({ message: 'Employee status updated.', employee: updated });
     } catch (err) {
       console.error('Update employee status error:', err.message);
@@ -181,10 +206,32 @@ const employeeController = {
   // ─── DELETE EMPLOYEE (merchant only) ─────────────────────────────────
   async delete(req, res) {
     try {
+      // Read before the delete: afterwards there is no name left to log, and
+      // a deletion with no record of who it was is the least useful possible
+      // audit entry.
+      //
+      // Employee.findById is not merchant-scoped, so the result is checked
+      // against the caller before it is used — every other 404 on this route
+      // is scoped, and this one must not become the exception that confirms
+      // another merchant's employee ids exist.
+      const existing = await Employee.findById(req.params.id);
+      if (!existing || existing.merchant_id !== req.merchantId) {
+        return res.status(404).json({ error: 'Employee not found.' });
+      }
+
       const deleted = await Employee.delete(req.params.id, req.merchantId);
       if (!deleted) {
         return res.status(404).json({ error: 'Employee not found.' });
       }
+
+      await auditFromRequest(req, {
+        action: ACTIONS.EMPLOYEE_DELETE,
+        entityType: 'employee',
+        entityId: req.params.id,
+        entityLabel: existing?.name,
+        details: { employeeCode: existing?.employee_code },
+      });
+
       res.json({ message: 'Employee deleted.' });
     } catch (err) {
       console.error('Delete employee error:', err.message);
@@ -216,8 +263,18 @@ const employeeController = {
 
       await Employee.updatePassword(req.params.id, passwordHash);
 
+      await auditFromRequest(req, {
+        action: ACTIONS.EMPLOYEE_RESET_PASSWORD,
+        entityType: 'employee',
+        entityId: employee.employee_id,
+        entityLabel: employee.name,
+        // The generated password is deliberately absent: a trail that records
+        // credentials is a place to steal them from.
+        details: { sessionsRevoked: true },
+      });
+
       res.json({
-        message: 'Password reset successfully.',
+        message: 'Password reset successfully. The salesman has been signed out on all devices.',
         credentials: { password: plainPassword },
       });
     } catch (err) {

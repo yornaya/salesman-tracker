@@ -22,11 +22,16 @@ function generateEmployeeCode() {
 }
 
 /**
- * Generate a secure random password (8-12 chars).
- * @param {number} length - Desired length (default 10)
+ * Generate a secure random password for a new salesman.
+ *
+ * 14 characters from a 58-symbol alphabet is ~82 bits. The default was 10,
+ * which sat below the 12-character floor the merchant's own password has to
+ * clear — a generated credential should not be the weakest one in the system.
+ *
+ * @param {number} length - Desired length (default 14)
  * @returns {string}
  */
-function generatePassword(length = 10) {
+function generatePassword(length = 14) {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
   let password = '';
   for (let i = 0; i < length; i++) {

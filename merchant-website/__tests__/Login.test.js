@@ -59,11 +59,10 @@ describe('LoginPage', () => {
   });
 
   test('submits login form successfully', async () => {
-    authAPI.login.mockResolvedValueOnce({
-      data: {
-        token: 'test-jwt-token',
-        merchant: { id: 'm-1', businessName: 'Test Store', email: 'test@test.com' },
-      },
+    // No token in the response: the server keeps it in an HttpOnly cookie and
+    // returns only the profile.
+    authAPI.signIn.mockResolvedValueOnce({
+      data: { merchant: { id: 'm-1', businessName: 'Test Store', email: 'test@test.com' } },
     });
 
     const { container } = render(<LoginPage />);
@@ -74,26 +73,23 @@ describe('LoginPage', () => {
     fireEvent.click(container.querySelector('button[type="submit"]'));
 
     await waitFor(() => {
-      expect(authAPI.login).toHaveBeenCalledWith({
+      expect(authAPI.signIn).toHaveBeenCalledWith({
         email: 'test@test.com',
         password: 'password123',
       });
     });
 
-    expect(Cookies.set).toHaveBeenCalledWith('merchant_token', 'test-jwt-token', {
-      expires: 7,
-      secure: false, // jsdom serves http:, so the secure flag is off here
-      sameSite: 'strict',
-    });
+    // The page must never write the token itself — that is the whole point of
+    // moving it server-side.
+    const cookiesWritten = Cookies.set.mock.calls.map(([name]) => name);
+    expect(cookiesWritten).not.toContain('merchant_token');
+    expect(cookiesWritten).toContain('merchant_data');
     expect(mockPush).toHaveBeenCalledWith('/dashboard');
   });
 
   test('submits register form successfully', async () => {
-    authAPI.register.mockResolvedValueOnce({
-      data: {
-        token: 'test-jwt-token',
-        merchant: { id: 'm-1', businessName: 'New Store', email: 'new@test.com' },
-      },
+    authAPI.signIn.mockResolvedValueOnce({
+      data: { merchant: { id: 'm-1', businessName: 'New Store', email: 'new@test.com' } },
     });
 
     const { container } = render(<LoginPage />);
@@ -107,7 +103,9 @@ describe('LoginPage', () => {
     fireEvent.click(container.querySelector('button[type="submit"]'));
 
     await waitFor(() => {
-      expect(authAPI.register).toHaveBeenCalledWith({
+      expect(authAPI.signIn).toHaveBeenCalledWith({
+        // Same route as login; the flag picks the registration path.
+        register: true,
         businessName: 'New Store',
         email: 'new@test.com',
         password: 'password123',
@@ -118,16 +116,12 @@ describe('LoginPage', () => {
       });
     });
 
-    expect(Cookies.set).toHaveBeenCalledWith('merchant_token', 'test-jwt-token', {
-      expires: 7,
-      secure: false, // jsdom serves http:, so the secure flag is off here
-      sameSite: 'strict',
-    });
+    expect(Cookies.set.mock.calls.map(([name]) => name)).not.toContain('merchant_token');
     expect(mockPush).toHaveBeenCalledWith('/dashboard');
   });
 
   test('does not navigate on failed login', async () => {
-    authAPI.login.mockRejectedValueOnce({
+    authAPI.signIn.mockRejectedValueOnce({
       response: { data: { error: 'Invalid email or password.' } },
     });
 
@@ -139,7 +133,7 @@ describe('LoginPage', () => {
     fireEvent.click(container.querySelector('button[type="submit"]'));
 
     await waitFor(() => {
-      expect(authAPI.login).toHaveBeenCalled();
+      expect(authAPI.signIn).toHaveBeenCalled();
     });
 
     expect(mockPush).not.toHaveBeenCalledWith('/dashboard');
@@ -156,7 +150,7 @@ describe('LoginPage', () => {
     expect(submitBtn).not.toBeDisabled();
 
     // Set up API mock to return a promise that never resolves (keeps loading=true)
-    authAPI.login.mockImplementationOnce(() => new Promise(() => {}));
+    authAPI.signIn.mockImplementationOnce(() => new Promise(() => {}));
 
     fireEvent.click(submitBtn);
 

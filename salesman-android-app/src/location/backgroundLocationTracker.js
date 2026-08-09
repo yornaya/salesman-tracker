@@ -2,6 +2,7 @@ import * as TaskManager from 'expo-task-manager';
 import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { locationAPI, isNetworkError } from '../services/api';
+import { handleGeofenceVerdict, ensureNotificationPermission, clearGeofenceState } from './geofenceAlerts';
 
 export const LOCATION_TASK_NAME = 'BACKGROUND_LOCATION_TASK';
 
@@ -11,7 +12,11 @@ const MAX_QUEUE_SIZE = 500; // Drop oldest entries beyond this cap
 const BATCH_SIZE = 200;     // Server caps a single batch at 200 entries
 
 // How often a position is reported while tracking is on.
-export const REPORT_INTERVAL_MS = 120000; // 2 minutes
+//
+// The server's live-pin window is sized against this (Employee.js,
+// LIVE_PING_WINDOW) — roughly four missed reports. Changing one without the
+// other either drops pins off the map early or leaves stopped salesmen on it.
+export const REPORT_INTERVAL_MS = 30000; // 30 seconds
 
 // Android's fused provider serves every location request in the process at the
 // FASTEST rate any of them asks for. The map screen's foreground watch runs at
@@ -45,7 +50,7 @@ async function shouldReportNow() {
 
 /**
  * Start background location tracking.
- * This runs every ~2 minutes (configurable via timeInterval).
+ * Reports every REPORT_INTERVAL_MS; see the note on that constant.
  */
 export async function startBackgroundTracking() {
   const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
@@ -56,6 +61,10 @@ export async function startBackgroundTracking() {
 
   // Clear the throttle so switching tracking on reports straight away.
   await AsyncStorage.removeItem(LAST_REPORT_KEY).catch(() => {});
+
+  // Asked at the start of a session rather than at app launch: the permission
+  // prompt then arrives with context, and only for salesmen who actually track.
+  await ensureNotificationPermission();
 
   // Announce the session before the first ping, so the pin appears promptly.
   await reportTrackingState(true);
@@ -87,10 +96,21 @@ export async function startBackgroundTracking() {
  * Stop background location tracking.
  */
 export async function stopBackgroundTracking() {
-  const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
-  if (hasStarted) {
-    await Location.stopLocationUpdatesAsync(LOCATION_TASK_NAME);
+  // Every step is guarded. This runs inside the logout path, and an
+  // exception here used to abort logout before the token was cleared —
+  // leaving the app signed in against a dead session, retrying forever.
+  try {
+    const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
+    if (hasStarted) {
+      await Location.stopLocationUpdatesAsync(LOCATION_TASK_NAME);
+    }
+  } catch (err) {
+    // TaskNotFoundException: the task was never registered — Expo Go on
+    // Android has no background location at all. Either way it is not
+    // running, which is what was being asked for.
+    console.warn('Could not stop the location task (already stopped?):', err.message);
   }
+
   // Always tell the server, even if the task had already stopped — the flag may
   // still be set from a previous session that ended without reporting.
   await reportTrackingState(false);
@@ -110,6 +130,16 @@ export async function reportTrackingState(isTracking) {
     console.warn(`Failed to report tracking=${isTracking}:`, err.message);
   }
 }
+
+/**
+ * Note on the `skipAuthLogout` flag inside locationAPI.setTracking:
+ *
+ * logout calls stopBackgroundTracking, which reports tracking=false. If that
+ * report 401s and the interceptor treats it as "log the user out", it calls
+ * logout again — which reports tracking=false again. That recursion fires a
+ * request per turn and is what exhausted the rate limiter and produced a wall
+ * of 429s followed by 401s.
+ */
 
 /**
  * Check if background tracking is active.
@@ -132,6 +162,9 @@ export async function clearTrackingData() {
       'tracking_weekly_log',
       'tracking_weekly_log_date',
     ]);
+    // The working area belongs to the salesman who was signed in, not to the
+    // device — leaving it behind would greet the next one with a stale banner.
+    await clearGeofenceState();
   } catch {}
 }
 
@@ -219,8 +252,12 @@ TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
 
   try {
     // Try to send immediately
-    await locationAPI.report(latitude, longitude);
+    const res = await locationAPI.report(latitude, longitude);
     console.log('📍 Location reported:', latitude, longitude);
+
+    // The server attaches its geofence verdict to the response, so leaving the
+    // working area is noticed on the same round-trip that reported it.
+    await handleGeofenceVerdict(res?.data?.geofence);
 
     // Connectivity is clearly back — drain anything queued while it was down.
     // This is what makes the queue self-healing without an app restart.

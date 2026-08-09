@@ -12,6 +12,12 @@ services:
       NODE_ENV: development
       # Browser-side axios calls reach the backend via the exposed host port
       NEXT_PUBLIC_API_URL: http://localhost:5000/api
+      # Server-side only. The API routes run inside this container, where
+      # "localhost" is this container — the backend is reachable by service
+      # name on the compose network. The public variable above stays a browser
+      # address, because that is what the browser needs for images and the
+      # socket.
+      API_INTERNAL_URL: http://backend:5000/api
       # Live maps (dashboard tracking + the client location picker).
       # Set NEXT_PUBLIC_MAPBOX_TOKEN in the root .env — hardcoding "" here used
       # to win over that file and leave the maps permanently disabled.

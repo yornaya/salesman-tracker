@@ -1,18 +1,20 @@
 const Inventory = require('../models/Inventory');
 const { parsePagination, paginatedResponse } = require('../utils/pagination');
 const { buildOrderBy, TEXT } = require('../utils/sorting');
+const { auditFromRequest, ACTIONS } = require('../utils/audit');
 
 /** Columns the product table may be sorted by, keyed as the UI names them. */
 const SORTABLE = {
   columns: {
     product_name: TEXT('product_name'),
-    // "Group by category" is category-then-name: the rows arrive contiguous,
-    // so the page can draw a heading each time the category changes.
-    category: { expr: TEXT('category'), then: `${TEXT('product_name')} ASC` },
     stock: 'quantity_available',
     price: 'price',
     last_updated: 'last_updated',
   },
+  // Products are always presented in category sections, so category leads the
+  // ordering whatever the merchant sorts by — price, stock and last-updated
+  // then order rows *inside* each section rather than across the whole table.
+  groupBy: { key: 'category', expr: TEXT('category') },
   defaultKey: 'product_name',
   defaultDir: 'asc',
   tiebreaker: 'product_id',
@@ -98,8 +100,27 @@ const inventoryController = {
   // ─── DELETE PRODUCT (merchant only) ──────────────────────────────────
   async remove(req, res) {
     try {
+      // A part inside a bundle cannot just vanish — the bundle would quietly
+      // become a different bundle. Name the offenders rather than failing on a
+      // foreign key or, worse, cascading the component away.
+      const bundles = await Inventory.bundlesContaining(req.params.id, req.merchantId);
+      if (bundles.length > 0) {
+        return res.status(409).json({
+          error: `This product is part of ${bundles.length} bundle${bundles.length === 1 ? '' : 's'}. Remove it from them first.`,
+          bundles: bundles.map((b) => b.bundle_name),
+        });
+      }
+
       const deleted = await Inventory.delete(req.params.id, req.merchantId);
       if (!deleted) return res.status(404).json({ error: 'Product not found.' });
+
+      await auditFromRequest(req, {
+        action: ACTIONS.PRODUCT_DELETE,
+        entityType: 'product',
+        entityId: deleted.product_id,
+        entityLabel: deleted.product_name,
+      });
+
       res.json({ message: 'Product deleted.' });
     } catch (err) {
       console.error('Delete product error:', err.message);

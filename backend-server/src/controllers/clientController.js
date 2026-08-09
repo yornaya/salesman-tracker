@@ -3,6 +3,7 @@ const { parsePagination, paginatedResponse } = require('../utils/pagination');
 const { buildOrderBy, TEXT } = require('../utils/sorting');
 const { toE164 } = require('../utils/phoneNumber');
 const storage = require('../utils/storage');
+const { auditFromRequest, ACTIONS } = require('../utils/audit');
 
 /** The client book is a directory — business name is the only useful sort. */
 const SORTABLE = {
@@ -211,6 +212,15 @@ const clientController = {
       if (!deleted) return res.status(404).json({ error: 'Client not found.' });
 
       await storage.remove(existing.image_path);
+
+      await auditFromRequest(req, {
+        action: ACTIONS.CLIENT_DELETE,
+        entityType: 'client',
+        entityId: existing.client_id,
+        entityLabel: existing.business_name,
+        details: { phoneNumber: existing.phone_number },
+      });
+
       res.json({ message: 'Client deleted.' });
     } catch (err) {
       console.error('Delete client error:', err.message);

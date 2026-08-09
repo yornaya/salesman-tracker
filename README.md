@@ -1,123 +1,138 @@
 # 📍 B2B Salesman Tracking & Inventory Management System
 
-A full-stack system for merchants to manage their sales force, track real-time locations, and handle inventory ordering.
+A full-stack system for a merchant to run a field sales team: a catalogue of
+parts, services and bundles, orders placed on the road, and live location
+tracking with per-salesman working areas.
 
 ## System Architecture
 
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│  Merchant       │     │  Node.js/Express │     │  PostgreSQL     │
-│  Website        │◄───►│  REST API        │◄───►│  Database       │
-│  (Next.js)      │     │  (Port 5000)     │     │                 │
-└─────────────────┘     └───────┬─────────┘     └─────────────────┘
-                                │
-┌─────────────────┐             │ Socket.io
-│  Salesman       │◄────────────┘
-│  Android App    │
-│  (React Native) │
-└─────────────────┘
+┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
+│  Merchant       │     │  Node.js/Express │     │  PostgreSQL 16  │
+│  Website        │◄───►│  REST API        │◄───►│  15 tables      │
+│  (Next.js 16)   │ BFF │  (Port 5000)     │     │                 │
+└─────────────────┘     └───────┬──────────┘     └─────────────────┘
+        │                       │
+        │ same-origin           │ Socket.io
+        │ /api/backend/*        │
+        ▼                       │
+   HttpOnly cookie     ┌────────┴────────┐
+   (token never        │  Salesman       │
+    reaches page JS)   │  Android App    │
+                       │  (Expo / RN)    │
+                       └─────────────────┘
 ```
+
+The dashboard never holds an API token in JavaScript. It talks to its own
+Next.js routes under `/api/backend/*`, which attach the credential server-side
+from an HttpOnly cookie. The Android app uses a bearer token held in the
+Android Keystore.
 
 ## Tech Stack
 
-| Component       | Technology                        |
-|-----------------|-----------------------------------|
-| Backend API     | Node.js + Express.js              |
-| Database        | PostgreSQL (local / Supabase)     |
-| Merchant Web    | Next.js (React)                   |
-| Android App     | React Native (Expo)               |
-| Auth            | JWT + bcrypt                      |
-| Real-time       | Socket.io                          |
-| Maps            | Mapbox GL JS (web), react-native-maps (mobile) |
-| **Containers**  | **Docker + Docker Compose**       |
+| Component       | Technology                                        |
+|-----------------|---------------------------------------------------|
+| Backend API     | Node.js + Express 4                               |
+| Database        | PostgreSQL 16                                     |
+| Merchant Web    | Next.js 16 + React 19                             |
+| Android App     | React Native 0.81 (Expo SDK 54)                   |
+| Auth            | JWT + bcrypt, versioned for revocation            |
+| Real-time       | Socket.io (scoped, short-lived handshake tokens)  |
+| Maps            | Mapbox GL JS (web), react-native-maps (mobile)    |
+| File storage    | Local disk or any S3-compatible bucket            |
+| Containers      | Docker + Docker Compose                           |
 
 ## Features
 
 ### Merchant Dashboard (Web)
-- 📊 **Live Dashboard** — real-time overview with key stats
-- 🗺️ **Live Map View** — see all active salesmen's locations on a Mapbox map
-- 👥 **Employee Management** — create salesman accounts with auto-generated codes & passwords
-- 📦 **Inventory Management** — add, edit, delete products with stock tracking
-- 📋 **Order Management** — view all orders, update statuses
-- ⏰ **Time Restrictions** — configure when salesmen can log in
+- 📊 **Live dashboard** — key stats, plus a standing banner for any salesman outside their working area
+- 🗺️ **Live map** — every tracked salesman, updating over Socket.io
+- 👥 **Salesman management** — accounts with generated codes and passwords, suspend/reactivate, password reset
+- 🧭 **Per-salesman geofence** — draw a working area on a map; both sides are alerted on a breach
+- 📦 **Catalogue** — products, services and bundles, grouped by category at all times
+- 📋 **Orders** — polymorphic lines (product, service or bundle), status workflow, remarks
+- 🏪 **Clients** — storefront photos, map-picked locations, archive instead of delete
+- 🧾 **Audit trail** — who deleted, suspended or reset what, and when
+- ⏰ **Time restrictions** — configure when salesmen may sign in
 
 ### Salesman Mobile App (Android)
-- 🔐 **Secure Login** — phone number + password authentication
-- 🔑 **Employee Code Lookup** — retrieve your code by phone number
-- 📍 **Background Location Tracking** — reports every 5 minutes (offline queue support)
-- 📦 **Inventory Browsing** — view available products with stock levels
-- 🛒 **Order Placement** — place orders that atomically reduce inventory
-- 📋 **Order History** — view past orders with status
-- 🗺️ **Live Map** — see your current tracked location
-- 📡 **Offline Support** — locations queued when offline, sent when back online
+- 🔐 **Login** — phone number + password, with employee code when a number serves two merchants
+- 📍 **Background tracking** — reports every 30 seconds, with an offline queue
+- 🧭 **Working-area alerts** — pinned notification and an on-screen warning when outside
+- ⏱️ **On-duty timer** — today and the past week, counted per calendar day
+- 📦 **Catalogue** — the same products, services and bundles the merchant sees
+- 🛒 **Order placement** — atomic stock deduction, optional remarks
+- 📋 **Order history**
 
 ### Backend API
-- 🔒 **JWT Authentication** — separate roles for merchant & employee
-- 🕐 **Server-side Time Restriction** — login/location tracking restricted before configured time
-- 📍 **Location Tracking API** — single & batch endpoint with history
-- 📦 **Atomic Order Processing** — stock deduction + order creation in a single transaction
-- 🔌 **Socket.io** — real-time location updates to merchant dashboard
-- 🗄️ **PostgreSQL** — 7 tables with proper foreign keys and indexes
-- 📋 **Auto Table Creation** — tables created on first startup
+- 🔒 **JWT auth** — separate merchant and salesman roles, revocable by bumping a per-account token version
+- 🛡️ **Password policy** — 12-character minimum, checked against the Have I Been Pwned corpus
+- 🐢 **Login throttling** — per-account exponential backoff on top of per-identity rate limiting
+- 🕐 **Time restriction** — enforced server-side, in the merchant's timezone
+- 📍 **Location API** — single and batch reporting, history, geofence evaluation
+- 📦 **Atomic orders** — stock deduction and order creation in one transaction, restored on cancel
+- 🔗 **Expiring image URLs** — storefront photos are signed and time-bounded
+- 🗄️ **PostgreSQL** — 15 tables, migrations applied on startup under an advisory lock
 
 ## Project Structure
 
 ```
 salesman-tracker-project/
-├── backend-server/          # Node.js + Express REST API
+├── backend-server/              # Node.js + Express REST API
+│   ├── migrations/              # Numbered SQL, applied once on startup
+│   ├── scripts/
+│   │   └── reset-merchant-password.js   # The only way back in for a locked-out merchant
 │   ├── src/
-│   │   ├── config/          # Database & env config
-│   │   ├── controllers/     # Route handlers
-│   │   ├── models/          # DB query functions
-│   │   ├── routes/          # Express routers
-│   │   ├── middleware/      # Auth & time restriction
-│   │   └── utils/           # JWT, hashing, code generation
-│   ├── Dockerfile           # Multi-stage Docker build
-│   ├── .dockerignore
-│   ├── .env.example
-│   └── package.json
+│   │   ├── config/              # Database & env validation
+│   │   ├── controllers/         # Route handlers
+│   │   ├── models/              # DB query functions
+│   │   ├── routes/              # Express routers
+│   │   ├── middleware/          # Auth, rate limiting, validation, time restriction
+│   │   └── utils/
+│   │       └── storage/         # local | s3 drivers behind one interface
+│   └── tests/                   # 374 tests
 │
-├── salesman-android-app/    # React Native (Expo) app
+├── merchant-website/            # Next.js merchant dashboard
+│   ├── pages/
+│   │   └── api/                 # BFF: session cookie + same-origin proxy
+│   │       ├── auth/            # login, logout, socket-ticket
+│   │       └── backend/         # [...path] proxy to the API
+│   ├── components/
+│   ├── lib/
+│   │   └── server/              # Server-only: session cookie, internal API URL
+│   └── __tests__/               # 154 tests
+│
+├── salesman-android-app/        # React Native (Expo) app
 │   ├── src/
-│   │   ├── screens/         # Login, Inventory, Order, Map, etc.
-│   │   ├── services/        # API client, auth, location services
-│   │   ├── location/        # Background location tracker
-│   │   ├── navigation/      # Stack & Tab navigation
-│   │   └── App.js
-│   └── package.json
+│   │   ├── screens/
+│   │   ├── services/            # API client, auth (SecureStore), location
+│   │   ├── location/            # Background tracker
+│   │   └── utils/               # On-duty time accounting
+│   ├── app.config.js            # Dynamic config (blocks cleartext in release)
+│   └── __tests__/               # 146 tests
 │
-├── merchant-website/         # Next.js merchant dashboard
-│   ├── pages/               # login, dashboard, inventory, employees
-│   ├── components/          # MapView, EmployeeCard, InventoryTable, Layout
-│   ├── services/            # API client
-│   ├── styles/              # Global CSS
-│   ├── Dockerfile           # Multi-stage Docker build
-│   ├── .dockerignore
-│   └── package.json
+├── docker-compose.yml           # Base: PostgreSQL + Backend
+├── docker-compose.override.yml  # Auto-merged: adds the frontend (dev)
+├── docker-compose.prod.yml      # Production: full stack with health checks
 │
-├── docker-compose.yml       # Base: PostgreSQL + Backend
-├── docker-compose.override.yml  # Auto-merge: adds Frontend (dev)
-├── docker-compose.prod.yml  # Production: full stack with health checks
-├── .env.prod.example        # Production environment template
-│
-└── docs/                    # Documentation
-    ├── er-diagram.md        # Database schema & relationships
-    ├── api-documentation.md # Full API reference
-    └── setup-instructions.md # How to run everything
+└── docs/
+    ├── api-documentation.md
+    ├── architecture-and-explanation.md
+    ├── audit-findings.md
+    ├── er-diagram.md
+    ├── setup-instructions.md
+    └── testing-guide.md
 ```
 
 ## Quick Start
 
-### Option A: Docker (Recommended — One Command)
+### Option A: Docker (recommended)
 
 > **Prerequisite:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) or Docker Engine + Compose.
 
 ```bash
-# Start PostgreSQL + Backend + Frontend with one command
 docker compose up -d
 ```
-
-That's it! The backend connects to PostgreSQL automatically via the internal Docker network (no `.env` file needed).
 
 | Service       | URL                          |
 |---------------|------------------------------|
@@ -125,109 +140,69 @@ That's it! The backend connects to PostgreSQL automatically via the internal Doc
 | Backend API   | `http://localhost:5000`      |
 | PostgreSQL    | `localhost:5432`             |
 
-> **Mapbox:** To see the live map, set your token before starting:
-> ```bash
-> # macOS / Linux / Git Bash
-> NEXT_PUBLIC_MAPBOX_TOKEN=pk.your-token docker compose up -d
->
-> # Windows cmd
-> set NEXT_PUBLIC_MAPBOX_TOKEN=pk.your-token && docker compose up -d
->
-> # Windows PowerShell
-> $env:NEXT_PUBLIC_MAPBOX_TOKEN="pk.your-token"; docker compose up -d
-> ```
-> Get a free token at [mapbox.com](https://www.mapbox.com).
-> *Already started without a token? Update `docker-compose.override.yml` or re-run with the env var — Docker recreates the frontend container automatically.*
+`JWT_SECRET` must be set — the compose file refuses to start without it. Put it
+in a root `.env`:
+
+```bash
+echo "JWT_SECRET=$(node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))")" > .env
+```
+
+> **Mapbox:** add `NEXT_PUBLIC_MAPBOX_TOKEN=pk.your-token` to the same `.env`
+> to enable the maps. Get a free token at [mapbox.com](https://www.mapbox.com).
 
 **Useful commands:**
 ```bash
-# View logs
-docker compose logs -f
+docker compose logs -f                       # View logs
+docker compose exec backend npm test         # Run backend tests in the container
+docker compose down                          # Stop
+docker compose down -v                       # Fresh start (deletes the database)
 
-# Run backend tests inside the container
-docker compose exec backend npm test
-
-# Stop everything
-docker compose down
-
-# Fresh start (delete database volume)
-docker compose down -v
+# Recover a merchant who has forgotten their password
+docker compose exec backend node scripts/reset-merchant-password.js --list
 ```
 
----
+### Option B: Manual setup
 
-### Option B: Manual Setup
-
-#### 1. Database
-```bash
-# Create a PostgreSQL database
-createdb salesman_tracker
-```
-
-#### 2. Backend
-```bash
-cd backend-server
-npm install
-cp .env.example .env
-# Edit .env with your DATABASE_URL
-npm run dev
-```
-
-#### 3. Merchant Website
-```bash
-cd merchant-website
-npm install
-# Set NEXT_PUBLIC_API_URL=http://localhost:5000/api
-# Set NEXT_PUBLIC_MAPBOX_TOKEN=your-token
-npm run dev
-```
-
-#### 4. Android App
-```bash
-cd salesman-android-app
-npm install
-# Update API_URL in src/services/api.js
-npm start
-# Press 'a' for Android
-```
-
-#### 5. Open the web app
-Visit `http://localhost:3000` → Register a merchant → Create employees → Add inventory → View live tracking!
+See [docs/setup-instructions.md](docs/setup-instructions.md) — it covers the
+per-project steps and the environment variables each one needs.
 
 ## Environment Variables
 
-| Variable                    | Description                      | Required | Used By      |
-|-----------------------------|----------------------------------|----------|-------------|
-| `DATABASE_URL`              | PostgreSQL connection string     | ✅ Yes   | Backend      |
-| `JWT_SECRET`                | Secret key for JWT tokens        | ✅ Yes   | Backend      |
-| `PORT`                      | Backend server port (default 5000)| No      | Backend      |
-| `NEXT_PUBLIC_API_URL`       | Backend URL for the frontend     | No       | Frontend     |
-| `NEXT_PUBLIC_MAPBOX_TOKEN`  | Mapbox token for maps            | Optional | Frontend     |
+| Variable                    | Description                                          | Required | Used by  |
+|-----------------------------|------------------------------------------------------|----------|----------|
+| `DATABASE_URL`              | PostgreSQL connection string                          | ✅        | Backend  |
+| `JWT_SECRET`                | Signing key. Production refuses to start without a real one of 32+ characters | ✅ | Backend |
+| `JWT_EXPIRES_IN`            | Token lifetime (default `7d`)                         | No       | Backend  |
+| `PORT`                      | Backend port (default `5000`)                         | No       | Backend  |
+| `CORS_ORIGIN`               | Comma-separated origins. Production denies all if unset | No     | Backend  |
+| `STORAGE_DRIVER`            | `local` (default) or `s3`                             | No       | Backend  |
+| `S3_BUCKET` and friends     | Required when `STORAGE_DRIVER=s3` — see `.env.example`| No       | Backend  |
+| `NEXT_PUBLIC_API_URL`       | API address **as the browser sees it**                | No       | Website  |
+| `API_INTERNAL_URL`          | API address as the Next **server** sees it (Docker)   | No       | Website  |
+| `NEXT_PUBLIC_MAPBOX_TOKEN`  | Mapbox token                                          | Optional | Website  |
+| `EXPO_PUBLIC_API_URL`       | API address for the app. Release builds must use `https://` | No | Android |
 
-## API Documentation
+## Documentation
 
-See [docs/api-documentation.md](docs/api-documentation.md) for the complete API reference — including pagination query parameters (`page`, `limit`, `status`) for inventory, employees, orders, and location logs endpoints.
-
-## Database Schema
-
-See [docs/er-diagram.md](docs/er-diagram.md) for the entity relationship diagram.
-
-## Setup Guide
-
-See [docs/setup-instructions.md](docs/setup-instructions.md) for detailed setup instructions.
+| Document | What it covers |
+|---|---|
+| [api-documentation.md](docs/api-documentation.md) | Every endpoint, with request and response shapes |
+| [architecture-and-explanation.md](docs/architecture-and-explanation.md) | How auth, storage, orders and tracking actually work, and why |
+| [er-diagram.md](docs/er-diagram.md) | Tables, columns and relationships |
+| [setup-instructions.md](docs/setup-instructions.md) | Running it locally and in production |
+| [testing-guide.md](docs/testing-guide.md) | Test layout and how to run each suite |
+| [audit-findings.md](docs/audit-findings.md) | Two security audits and what came of them |
 
 ## Production Deployment
 
 ```bash
-# 1. Configure secrets
 cp .env.prod.example .env
-# Edit JWT_SECRET, NEXT_PUBLIC_API_URL, etc.
-
-# 2. Build and deploy
+# Set JWT_SECRET to a real random value, plus NEXT_PUBLIC_API_URL and CORS_ORIGIN
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-See [docker-compose.prod.yml](./docker-compose.prod.yml) for the full production configuration.
+The backend validates its environment at startup and refuses to run in
+production with a missing, short, or example `JWT_SECRET`.
 
 ## License
 

@@ -24,9 +24,14 @@ const TEXT = (expr) => `LOWER(${expr})`;
  * @param {string} spec.tiebreaker - a unique column. Without a total ordering,
  *   rows with equal sort values can repeat or vanish across page boundaries,
  *   because LIMIT/OFFSET re-runs the sort per page.
+ * @param {{key: string, expr: string}} [spec.groupBy] - a column that always
+ *   leads the ordering, whatever the caller asked to sort by. Used where rows
+ *   are presented in sections: the section must stay contiguous, so the chosen
+ *   column can only order rows *within* a section. Skipped when the caller is
+ *   sorting by the grouping column itself.
  * @returns {{ orderBy: string, sortBy: string, sortDir: 'asc'|'desc' }}
  */
-function buildOrderBy(query = {}, { columns, defaultKey, defaultDir = 'asc', tiebreaker }) {
+function buildOrderBy(query = {}, { columns, defaultKey, defaultDir = 'asc', tiebreaker, groupBy }) {
   const requestedKey = query.sortBy;
   const key =
     typeof requestedKey === 'string' &&
@@ -42,9 +47,18 @@ function buildOrderBy(query = {}, { columns, defaultKey, defaultDir = 'asc', tie
   const spec = columns[key];
   const { expr, then } = typeof spec === 'string' ? { expr: spec, then: null } : spec;
 
+  const parts = [];
+
+  // The grouping column leads, always ascending. Sorting by price must not be
+  // allowed to interleave categories — a section that is not contiguous cannot
+  // be rendered as a section at all.
+  if (groupBy && key !== groupBy.key) {
+    parts.push(`${groupBy.expr} ASC NULLS LAST`);
+  }
+
   // NULLS LAST in both directions: a product with no category belongs at the
   // bottom of the list, not floating to the top the moment you reverse it.
-  const parts = [`${expr} ${sql} NULLS LAST`];
+  parts.push(`${expr} ${sql} NULLS LAST`);
   if (then) parts.push(then);
   parts.push(tiebreaker);
 

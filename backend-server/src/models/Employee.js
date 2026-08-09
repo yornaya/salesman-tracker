@@ -1,30 +1,48 @@
 const { queryWithClient } = require('../config/db');
 const { queryPaginated } = require('../utils/pagination');
+const { likeTerm } = require('../utils/likeTerm');
 
 /**
  * How long after its last ping a tracking employee is still considered live.
  *
  * Belt and braces alongside the is_tracking flag: if the app is killed, loses
  * power or crashes, it never gets to report "stopped", so the flag alone would
- * leave a pin on the map indefinitely. Generous enough to survive one missed
- * report at the 2-minute cadence.
+ * leave a pin on the map indefinitely.
+ *
+ * Sized at roughly four missed reports. This tracks the app's cadence: at the
+ * old 2-minute interval it was 6 minutes, and it came down with the move to
+ * 30-second pings — otherwise a salesman who stopped would sit on the map for
+ * twelve cycles rather than a few.
  */
-const LIVE_PING_WINDOW = '6 minutes';
+const LIVE_PING_WINDOW = '2 minutes';
 
 const PUBLIC_COLUMNS =
-  'employee_id, merchant_id, name, phone_number, employee_code, status, assigned_region, created_at';
+  'employee_id, merchant_id, name, phone_number, employee_code, status, assigned_region, created_at, '
+  + 'geofence_latitude, geofence_longitude, geofence_radius_m, is_outside_geofence';
 
 const Employee = {
   /**
    * Create a new employee (salesman).
    */
-  async create({ merchantId, name, phoneNumber, passwordHash, employeeCode, assignedRegion }) {
+  async create({ merchantId, name, phoneNumber, passwordHash, employeeCode, assignedRegion,
+                 geofenceLatitude, geofenceLongitude, geofenceRadiusM }) {
     const sql = `
-      INSERT INTO employees (merchant_id, name, phone_number, password_hash, employee_code, assigned_region)
-      VALUES ($1, $2, $3, $4, $5, $6)
+      INSERT INTO employees (
+        merchant_id, name, phone_number, password_hash, employee_code, assigned_region,
+        geofence_latitude, geofence_longitude, geofence_radius_m
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING ${PUBLIC_COLUMNS}
     `;
-    const { rows } = await queryWithClient(sql, [merchantId, name, phoneNumber, passwordHash, employeeCode, assignedRegion || null]);
+    // The three geofence columns are set or cleared together — migration 013
+    // rejects a half-set fence, which would otherwise never fire.
+    const fenced = geofenceRadiusM != null && geofenceLatitude != null && geofenceLongitude != null;
+    const { rows } = await queryWithClient(sql, [
+      merchantId, name, phoneNumber, passwordHash, employeeCode, assignedRegion || null,
+      fenced ? geofenceLatitude : null,
+      fenced ? geofenceLongitude : null,
+      fenced ? geofenceRadiusM : null,
+    ]);
     return rows[0];
   },
 
@@ -109,7 +127,7 @@ const Employee = {
 
     if (search && search.trim()) {
       conditions.push('(name ILIKE $2 OR employee_code ILIKE $2)');
-      params.push(`%${search.trim()}%`);
+      params.push(likeTerm(search));
     }
 
     return queryPaginated({
@@ -153,6 +171,22 @@ const Employee = {
       params.push(fields.assignedRegion);
     }
 
+    // The fence moves as a unit. `null` clears it; omitting it leaves it be.
+    if (fields.geofence !== undefined) {
+      const g = fields.geofence;
+      const fenced = g && g.radiusM != null && g.latitude != null && g.longitude != null;
+      setClauses.push(`geofence_latitude = $${idx++}`);
+      params.push(fenced ? g.latitude : null);
+      setClauses.push(`geofence_longitude = $${idx++}`);
+      params.push(fenced ? g.longitude : null);
+      setClauses.push(`geofence_radius_m = $${idx++}`);
+      params.push(fenced ? g.radiusM : null);
+      // Removing or moving a fence settles any breach it had raised, so the
+      // salesman is not left flagged against a boundary that no longer exists.
+      setClauses.push('is_outside_geofence = FALSE');
+      setClauses.push('geofence_alerted_at = NULL');
+    }
+
     if (setClauses.length === 0) return null;
 
     params.push(id, merchantId);
@@ -167,13 +201,31 @@ const Employee = {
 
   /**
    * Update employee status, scoped to the owning merchant.
+   *
+   * Suspending bumps token_version as well. The status check in authMiddleware
+   * already blocks a suspended salesman on their next request, so this is not
+   * about the suspension itself — it is about what happens afterwards. Without
+   * the bump, reactivating someone silently brings every token issued before
+   * the suspension back to life, including one on a phone that was the reason
+   * for suspending them.
+   *
+   * Reactivation deliberately does not bump: there is nothing to invalidate,
+   * and the salesman signs in fresh anyway.
    */
   async updateStatus(id, merchantId, status) {
+    // Decided here rather than with a CASE on $1 in the statement: reusing the
+    // one parameter as both a varchar assignment and a text comparison makes
+    // Postgres refuse with "inconsistent types deduced for parameter $1", and
+    // a bind parameter says what is happening more plainly than the SQL did.
+    const versionBump = status === 'active' ? 0 : 1;
+
     const { rows } = await queryWithClient(
-      `UPDATE employees SET status = $1
-       WHERE employee_id = $2 AND merchant_id = $3
+      `UPDATE employees
+       SET status = $1,
+           token_version = token_version + $2
+       WHERE employee_id = $3 AND merchant_id = $4
        RETURNING ${PUBLIC_COLUMNS}`,
-      [status, id, merchantId]
+      [status, versionBump, id, merchantId]
     );
     return rows[0] || null;
   },
@@ -199,9 +251,37 @@ const Employee = {
 
   /**
    * Update employee's password hash.
+   *
+   * Bumps token_version alongside it, so every session opened with the old
+   * password ends. This covers both cases that matter: a salesman changing
+   * their own password because it was seen, and a merchant resetting it for
+   * someone whose phone was lost — in the second, the person holding the
+   * phone is exactly who must be signed out.
+   *
+   * @returns {Promise<number|null>} the new token version
    */
   async updatePassword(id, passwordHash) {
-    await queryWithClient('UPDATE employees SET password_hash = $1 WHERE employee_id = $2', [passwordHash, id]);
+    const { rows } = await queryWithClient(
+      `UPDATE employees
+       SET password_hash = $1, token_version = token_version + 1
+       WHERE employee_id = $2
+       RETURNING token_version`,
+      [passwordHash, id]
+    );
+    return rows[0] ? rows[0].token_version : null;
+  },
+
+  /**
+   * Invalidate every token issued for this employee so far.
+   * @returns {Promise<number|null>} the new version, or null if no such row
+   */
+  async revokeTokens(id) {
+    const { rows } = await queryWithClient(
+      `UPDATE employees SET token_version = token_version + 1
+       WHERE employee_id = $1 RETURNING token_version`,
+      [id]
+    );
+    return rows[0] ? rows[0].token_version : null;
   },
 
   /**
@@ -232,6 +312,27 @@ const Employee = {
    * Flip an employee's tracking flag.
    * @returns {Promise<object|null>} the updated row
    */
+  /**
+   * Record where a salesman stands relative to their fence.
+   * `alertedAt` is only written when the merchant was actually told, so the
+   * quiet period is measured from the last alert rather than the last ping.
+   */
+  async setGeofenceState(employeeId, isOutside, alertedAt, client) {
+    const sets = ['is_outside_geofence = $1'];
+    const params = [isOutside];
+    if (alertedAt) {
+      sets.push('geofence_alerted_at = NOW()');
+    }
+    params.push(employeeId);
+    const { rows } = await queryWithClient(
+      `UPDATE employees SET ${sets.join(', ')} WHERE employee_id = $${params.length}
+       RETURNING employee_id, merchant_id, name, is_outside_geofence, geofence_alerted_at`,
+      params,
+      client
+    );
+    return rows[0] || null;
+  },
+
   async setTracking(employeeId, isTracking) {
     const { rows } = await queryWithClient(
       `UPDATE employees
@@ -241,6 +342,34 @@ const Employee = {
       [isTracking, employeeId]
     );
     return rows[0] || null;
+  },
+
+  /**
+   * Record a failed login attempt and the backoff it earns.
+   * @param {Date|null} lockedUntil - when the account may try again
+   */
+  async recordFailedLogin(id, attempts, lockedUntil) {
+    await queryWithClient(
+      `UPDATE employees
+       SET failed_login_attempts = $1, locked_until = $2
+       WHERE employee_id = $3`,
+      [attempts, lockedUntil, id]
+    );
+  },
+
+  /**
+   * Clear the failure streak after a successful sign-in.
+   *
+   * Guarded so an ordinary login does not write to the row on every request —
+   * the overwhelming majority of sign-ins have nothing to clear.
+   */
+  async clearLoginFailures(id) {
+    await queryWithClient(
+      `UPDATE employees
+       SET failed_login_attempts = 0, locked_until = NULL
+       WHERE employee_id = $1 AND (failed_login_attempts <> 0 OR locked_until IS NOT NULL)`,
+      [id]
+    );
   },
 };
 

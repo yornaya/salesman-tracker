@@ -1,5 +1,5 @@
-import Cookies from 'js-cookie';
 import { io } from 'socket.io-client';
+import { authAPI } from './api';
 
 const SOCKET_URL = process.env.NEXT_PUBLIC_API_URL
   ? process.env.NEXT_PUBLIC_API_URL.replace('/api', '')
@@ -12,7 +12,7 @@ let socket = null;
  * Passes the JWT in the handshake auth for server-side verification.
  * Returns the socket instance.
  */
-export function connectSocket(merchantId) {
+export async function connectSocket(merchantId) {
   // If already connected to the same merchant, return existing
   if (socket?.connected) {
     return socket;
@@ -21,7 +21,18 @@ export function connectSocket(merchantId) {
   // Disconnect any previous connection first
   disconnectSocket();
 
-  const token = Cookies.get('merchant_token');
+  // A handshake needs its credential in JavaScript, which is exactly what the
+  // HttpOnly session cookie exists to prevent for the real token. So ask the
+  // server for a ticket instead: one minute, and every HTTP route refuses it.
+  let token;
+  try {
+    ({ token } = (await authAPI.socketTicket()).data);
+  } catch (err) {
+    // The dashboard polls as well as listening, so it stays usable without a
+    // socket — the live pins just stop being live.
+    console.warn('⚠️ Could not get a socket ticket:', err.message);
+    return null;
+  }
 
   socket = io(SOCKET_URL, {
     transports: ['websocket', 'polling'],
@@ -100,6 +111,31 @@ export function onTrackingStopped(callback) {
   return () => {
     registeredOn.off('tracking:stopped', handler);
   };
+}
+
+/**
+ * A salesman crossing out of their working area, and coming back.
+ *
+ * The server only emits on the crossing, and at most once per quiet period
+ * while they stay out, so these fire rarely enough to raise a toast for each.
+ */
+export function onGeofenceBreach(callback) {
+  if (!socket) {
+    console.warn('Socket not connected — cannot subscribe to geofence alerts');
+    return () => {};
+  }
+  const handler = (data) => callback(data);
+  socket.on('geofence:breach', handler);
+  const registeredOn = socket;
+  return () => registeredOn.off('geofence:breach', handler);
+}
+
+export function onGeofenceReturn(callback) {
+  if (!socket) return () => {};
+  const handler = (data) => callback(data);
+  socket.on('geofence:returned', handler);
+  const registeredOn = socket;
+  return () => registeredOn.off('geofence:returned', handler);
 }
 
 /**

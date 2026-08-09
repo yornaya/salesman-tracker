@@ -18,12 +18,12 @@ import PhoneInput from '../components/PhoneInput';
 import { DEFAULT_COUNTRY_CODE, toE164 } from '../constants/countries';
 import { saveAuth } from '../services/authService';
 import { requestLocationPermissions } from '../services/locationService';
+import { startSession } from '../utils/trackingTime';
 import {
   clearTrackingData,
   startBackgroundTracking,
 } from '../location/backgroundLocationTracker';
 
-const SESSION_START_KEY = 'tracking_session_start';
 const EMPLOYEE_ID_KEY = 'tracking_employee_id';
 
 export default function LoginScreen({ navigation }) {
@@ -80,9 +80,10 @@ export default function LoginScreen({ navigation }) {
         );
       }
 
-      // Auto-start tracking — set session start and begin background tracking
-      const now = Date.now();
-      await AsyncStorage.setItem(SESSION_START_KEY, String(now));
+      // Auto-start tracking. startSession settles any day boundary first,
+      // so signing in the morning after an overnight shift starts today at
+      // zero rather than inheriting yesterday's clock.
+      await startSession();
       await startBackgroundTracking();
 
       navigation.reset({

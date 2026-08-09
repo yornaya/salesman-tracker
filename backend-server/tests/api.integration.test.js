@@ -196,7 +196,7 @@ describe('POST /api/auth/merchant/register', () => {
 
     const res = await request(app)
       .post('/api/auth/merchant/register')
-      .send({ businessName: 'Test Store', email: 'existing@test.com', password: 'password123' });
+      .send({ businessName: 'Test Store', email: 'existing@test.com', password: 'a-long-enough-passphrase' });
 
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/already exists/i);
@@ -535,10 +535,44 @@ describe('Employees API', () => {
 
     // Defence in depth: the UPDATE must carry merchant_id, not rely on a
     // controller-side check that a future refactor could drop.
-    const [sql, params] = mockQuery.mock.calls[mockQuery.mock.calls.length - 1];
-    expect(sql).toMatch(/UPDATE employees/i);
+    //
+    // Found by matching rather than by position — a status change is now
+    // followed by an audit INSERT, so the last call is no longer this one.
+    const [sql, params] = mockQuery.mock.calls.find(
+      ([text]) => typeof text === 'string' && /UPDATE employees/i.test(text)
+    );
     expect(sql).toMatch(/merchant_id/);
     expect(params).toContain('merchant-uuid-1');
+
+    // Suspending also ends the salesman's sessions. Without it, reactivating
+    // them later silently revives every token issued before the suspension —
+    // including one on the phone that prompted it.
+    expect(sql).toMatch(/token_version\s*=\s*token_version\s*\+/i);
+    expect(params).toContain(1);
+  });
+
+  test('reactivating does not bump the token version', async () => {
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
+      rowCount: 1,
+    });
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ employee_id: 'emp-uuid-1', merchant_id: 'merchant-uuid-1', name: 'Rahul Sharma', status: 'active' }],
+      rowCount: 1,
+    });
+
+    await request(app)
+      .patch('/api/employees/550e8400-e29b-41d4-a716-446655440000/status')
+      .set(...authHeader)
+      .send({ status: 'active' });
+
+    const [, params] = mockQuery.mock.calls.find(
+      ([text]) => typeof text === 'string' && /UPDATE employees/i.test(text)
+    );
+    // There is nothing to invalidate on the way back in, and bumping here
+    // would sign out a salesman who was just restored.
+    expect(params).toContain(0);
+    expect(params).not.toContain(1);
   });
 
   test('PATCH /api/employees/:id/status returns 404 when employee not found', async () => {
@@ -746,6 +780,9 @@ describe('Inventory API', () => {
       rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
       rowCount: 1,
     });
+    // Inventory.bundlesContaining — a part inside a bundle cannot be deleted,
+    // so the controller checks before removing. Empty: not in any bundle.
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     // Inventory.delete — one scoped DELETE, returning the removed id
     mockQuery.mockResolvedValueOnce({
       rows: [{ product_id: '550e8400-e29b-41d4-a716-446655440000' }],
@@ -765,6 +802,9 @@ describe('Inventory API', () => {
       rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
       rowCount: 1,
     });
+    // Inventory.bundlesContaining — the controller now refuses to delete a
+    // part that is inside a bundle. Empty: this one is not.
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     mockQuery.mockResolvedValueOnce({
       rows: [{ product_id: '550e8400-e29b-41d4-a716-446655440000' }],
       rowCount: 1,
@@ -774,8 +814,11 @@ describe('Inventory API', () => {
       .delete('/api/inventory/550e8400-e29b-41d4-a716-446655440000')
       .set(...authHeader);
 
-    const [sql, params] = mockQuery.mock.calls[mockQuery.mock.calls.length - 1];
-    expect(sql).toMatch(/DELETE FROM inventory/i);
+    // Found by matching, not by position: the delete is followed by an audit
+    // INSERT, so "the last call" stopped being the statement under test.
+    const [sql, params] = mockQuery.mock.calls.find(
+      ([text]) => typeof text === 'string' && /DELETE FROM inventory/i.test(text)
+    );
     expect(sql).toMatch(/merchant_id/);
     expect(params).toContain('merchant-uuid-1');
   });
@@ -785,6 +828,9 @@ describe('Inventory API', () => {
       rows: [{ merchant_id: 'merchant-uuid-1', business_name: 'Test', country_code: 'IN', dial_code: '+91' }],
       rowCount: 1,
     });
+    // Inventory.bundlesContaining — the controller now refuses to delete a
+    // part that is inside a bundle. Empty: this one is not.
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     mockQuery.mockResolvedValueOnce({
       rows: [{ product_id: '550e8400-e29b-41d4-a716-446655440001' }],
       rowCount: 1,
@@ -1216,6 +1262,20 @@ describe('Orders API', () => {
       rowCount: 1,
     });
 
+    // resolveLine → Inventory.findById. Name and price are read before any
+    // stock moves now, so a line that names nothing real fails before
+    // anything has been deducted.
+    mockQuery.mockResolvedValueOnce({
+      rows: [{
+        product_id: 'product-uuid-1',
+        merchant_id: 'merchant-uuid-1',
+        product_name: 'Coca-Cola 250ml',
+        quantity_available: 100,
+        price: '20.00',
+      }],
+      rowCount: 1,
+    });
+
     // 4 — Inventory.deductStock returns the updated product with price
     mockQuery.mockResolvedValueOnce({
       rows: [{
@@ -1301,6 +1361,20 @@ describe('Orders API', () => {
         client_name: 'Test',
         status: 'pending',
         created_at: new Date().toISOString(),
+      }],
+      rowCount: 1,
+    });
+
+    // resolveLine → Inventory.findById. Name and price are read before any
+    // stock moves now, so a line that names nothing real fails before
+    // anything has been deducted.
+    mockQuery.mockResolvedValueOnce({
+      rows: [{
+        product_id: 'product-uuid-1',
+        merchant_id: 'merchant-uuid-1',
+        product_name: 'Coca-Cola 250ml',
+        quantity_available: 2,
+        price: '20.00',
       }],
       rowCount: 1,
     });
@@ -1951,6 +2025,17 @@ describe('Stock reconciliation', () => {
     });
     mockQuery.mockResolvedValueOnce({ rows: [{ product_id: 'product-1' }], rowCount: 1 });
     mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+    // resolveLine → Inventory.findById for the replacement line.
+    mockQuery.mockResolvedValueOnce({
+      rows: [{
+        product_id: 'product-2',
+        merchant_id: 'merchant-uuid-1',
+        product_name: 'Cola',
+        quantity_available: 2,
+        price: '20.00',
+      }],
+      rowCount: 1,
+    });
     // Inventory.deductStock — not enough stock
     mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     // Inventory.findById inside deductStock, for the error message
@@ -2155,7 +2240,7 @@ describe('PATCH /api/auth/*/password', () => {
   test('merchant password change requires authentication', async () => {
     const res = await request(app)
       .patch('/api/auth/merchant/password')
-      .send({ currentPassword: 'a', newPassword: 'newpassword1' });
+      .send({ currentPassword: 'a', newPassword: 'a-long-enough-passphrase' });
     expect(res.status).toBe(401);
   });
 
@@ -2171,7 +2256,7 @@ describe('PATCH /api/auth/*/password', () => {
       .send({ currentPassword: 'oldpassword', newPassword: 'short' });
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/at least 8 characters/i);
+    expect(res.body.error).toMatch(/at least 12 characters/i);
   });
 
   test('rejects a wrong current password', async () => {
@@ -2188,7 +2273,7 @@ describe('PATCH /api/auth/*/password', () => {
     const res = await request(app)
       .patch('/api/auth/merchant/password')
       .set('Authorization', `Bearer ${merchantToken}`)
-      .send({ currentPassword: 'not-the-real-one', newPassword: 'newpassword1' });
+      .send({ currentPassword: 'not-the-real-one', newPassword: 'a-long-enough-passphrase' });
 
     expect(res.status).toBe(401);
     expect(res.body.error).toMatch(/current password is incorrect/i);
@@ -2203,29 +2288,39 @@ describe('PATCH /api/auth/*/password', () => {
       rows: [{ merchant_id: 'merchant-uuid-1', password_hash: await bcrypt.hash('the-real-one', 4) }],
       rowCount: 1,
     });
-    // Merchant.updatePassword
-    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+    // Merchant.updatePassword — returns the bumped token_version
+    mockQuery.mockResolvedValueOnce({ rows: [{ token_version: 4 }], rowCount: 1 });
 
     const res = await request(app)
       .patch('/api/auth/merchant/password')
       .set('Authorization', `Bearer ${merchantToken}`)
-      .send({ currentPassword: 'the-real-one', newPassword: 'newpassword1' });
+      .send({ currentPassword: 'the-real-one', newPassword: 'a-long-enough-passphrase' });
 
     expect(res.status).toBe(200);
 
     const update = mockQuery.mock.calls.find(
-      ([sql]) => typeof sql === 'string' && /UPDATE merchants SET password_hash/i.test(sql)
+      // Whitespace-tolerant: the statement spans lines since it started
+      // bumping token_version alongside the hash.
+      ([sql]) => typeof sql === 'string' && /UPDATE merchants\s+SET password_hash/i.test(sql)
     );
     expect(update).toBeDefined();
     // A hash, never the plaintext.
-    expect(update[1][0]).not.toBe('newpassword1');
+    expect(update[1][0]).not.toBe('a-long-enough-passphrase');
     expect(update[1][0]).toMatch(/^\$2[aby]\$/);
+
+    // Changing the password has to end every session opened with the old one.
+    expect(update[0]).toMatch(/token_version\s*=\s*token_version\s*\+\s*1/i);
+
+    // ...including the caller's, so a replacement comes back or the merchant
+    // is signed out by their own successful password change.
+    expect(res.body.token).toEqual(expect.any(String));
+    expect(jwt.verify(res.body.token, process.env.JWT_SECRET).tokenVersion).toBe(4);
   });
 
   test('employee password change requires authentication', async () => {
     const res = await request(app)
       .patch('/api/auth/employee/password')
-      .send({ currentPassword: 'a', newPassword: 'newpassword1' });
+      .send({ currentPassword: 'a', newPassword: 'a-long-enough-passphrase' });
     expect(res.status).toBe(401);
   });
 });
@@ -2246,8 +2341,8 @@ describe('POST /api/employees/:id/reset-password', () => {
       rows: [{ employee_id: EMP_ID, merchant_id: 'merchant-uuid-1', name: 'John' }],
       rowCount: 1,
     });
-    // Employee.updatePassword
-    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+    // Employee.updatePassword — returns the bumped token_version
+    mockQuery.mockResolvedValueOnce({ rows: [{ token_version: 2 }], rowCount: 1 });
 
     const res = await request(app)
       .post(`/api/employees/${EMP_ID}/reset-password`)
@@ -2257,10 +2352,15 @@ describe('POST /api/employees/:id/reset-password', () => {
     expect(res.body.credentials.password).toEqual(expect.any(String));
 
     const update = mockQuery.mock.calls.find(
-      ([sql]) => typeof sql === 'string' && /UPDATE employees SET password_hash/i.test(sql)
+      ([sql]) => typeof sql === 'string' && /UPDATE employees\s+SET password_hash/i.test(sql)
     );
+    expect(update).toBeDefined();
     expect(update[1][0]).not.toBe(res.body.credentials.password);
     expect(update[1][0]).toMatch(/^\$2[aby]\$/);
+
+    // A merchant resets a salesman's password because the phone is gone.
+    // Whoever is holding it has to be signed out by the same action.
+    expect(update[0]).toMatch(/token_version\s*=\s*token_version\s*\+\s*1/i);
   });
 
   test('404s for another merchant\'s employee', async () => {
@@ -2505,7 +2605,9 @@ describe('Clients API', () => {
       .attach('image', jpegBuffer, 'storefront.jpg');
 
     expect(res.status).toBe(201);
-    expect(res.body.client.imageUrl).toBe('/uploads/clients/abc123.jpg');
+    // Signed and time-bounded now: the path is unchanged, with a signature
+    // the static handler checks before serving. See utils/signedUpload.
+    expect(res.body.client.imageUrl).toMatch(/^\/uploads\/clients\/abc123\.jpg\?e=\d+&s=[\w-]+$/);
   });
 
   // Content-Type is client-controlled, so the format check reads magic bytes.

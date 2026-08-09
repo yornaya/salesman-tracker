@@ -1,13 +1,15 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 import toast from 'react-hot-toast';
 import Layout from '../components/Layout';
 import EmployeeCard from '../components/EmployeeCard';
 import Pagination from '../components/Pagination';
 import { employeeAPI } from '../services/api';
 import PhoneInput from '../components/PhoneInput';
-import { getMerchantCountry } from '../lib/merchant';
+import GeofencePicker from '../components/GeofencePicker';
+import { useMerchantCountry } from '../lib/useMerchant';
 import { toNational } from '../lib/countries';
 
 const ITEMS_PER_PAGE = 10;
@@ -25,14 +27,18 @@ export default function EmployeesPage() {
     name: '',
     phoneNumber: '',
     assignedRegion: '',
+    geofence: null,
   });
   const [editForm, setEditForm] = useState({
     name: '',
     phoneNumber: '',
     assignedRegion: '',
+    geofence: null,
   });
   // Read after hydration so server and client markup match.
-  const [country, setCountry] = useState({ countryCode: 'IN', dialCode: '+91' });
+  // From the cookie store, not an effect: the dial code is right on the
+  // first render instead of correcting itself a moment later.
+  const country = useMerchantCountry();
   const [createdCredentials, setCreatedCredentials] = useState(null);
   const [creating, setCreating] = useState(false);
 
@@ -59,16 +65,9 @@ export default function EmployeesPage() {
   const [deletingEmployee, setDeletingEmployee] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
-  useEffect(() => {
-    if (!Cookies.get('merchant_token')) {
-      router.push('/login');
-      return;
-    }
-    // Read the cookie after hydration so server and client markup agree.
-    setCountry(getMerchantCountry());
-    fetchEmployees(1);
-  }, []);
-
+  // Declared above the effect that calls it. Below, the effect closed over a
+  // `const` still in its temporal dead zone — legal only because effects run
+  // after render, and the same shape as a crash this project already had.
   const fetchEmployees = async (p, searchTerm) => {
     try {
       const params = { page: p || page, limit: ITEMS_PER_PAGE };
@@ -84,6 +83,15 @@ export default function EmployeesPage() {
     }
   };
 
+  useEffect(() => {
+    if (!Cookies.get(FLAG_COOKIE)) {
+      router.push('/login');
+      return;
+    }
+    fetchEmployees(1);
+  }, []);
+
+
   const handleCreate = async (e) => {
     e.preventDefault();
     setCreating(true);
@@ -94,7 +102,7 @@ export default function EmployeesPage() {
         password: res.data.credentials?.password,
       });
       toast.success('Employee created!');
-      setNewEmployee({ name: '', phoneNumber: '', assignedRegion: '' });
+      setNewEmployee({ name: '', phoneNumber: '', assignedRegion: '', geofence: null });
       fetchEmployees(1);
       setPage(1);
     } catch (err) {
@@ -111,6 +119,14 @@ export default function EmployeesPage() {
       // Stored numbers are E.164; the form edits the national part only.
       phoneNumber: toNational(employee.phone_number, country.countryCode),
       assignedRegion: employee.assigned_region || '',
+      // Reconstructed from the flat columns the API returns.
+      geofence: employee.geofence_radius_m
+        ? {
+            latitude: parseFloat(employee.geofence_latitude),
+            longitude: parseFloat(employee.geofence_longitude),
+            radiusM: employee.geofence_radius_m,
+          }
+        : null,
     });
     setShowEditModal(true);
   };
@@ -338,6 +354,13 @@ export default function EmployeesPage() {
                       onChange={(e) => setNewEmployee({ ...newEmployee, assignedRegion: e.target.value })}
                     />
                   </div>
+                  <div className="form-group">
+                    <label className="form-label">Working area (optional)</label>
+                    <GeofencePicker
+                      value={newEmployee.geofence}
+                      onChange={(g) => setNewEmployee({ ...newEmployee, geofence: g })}
+                    />
+                  </div>
                   <div className="flex gap-3" style={{ marginTop: '1.5rem' }}>
                     <button type="submit" className="btn btn-primary" disabled={creating}>
                       {creating ? 'Creating...' : 'Create'}
@@ -465,6 +488,13 @@ export default function EmployeesPage() {
                   className="form-input"
                   value={editForm.assignedRegion}
                   onChange={(e) => setEditForm({ ...editForm, assignedRegion: e.target.value })}
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Working area (optional)</label>
+                <GeofencePicker
+                  value={editForm.geofence}
+                  onChange={(g) => setEditForm({ ...editForm, geofence: g })}
                 />
               </div>
               <div className="flex gap-3" style={{ marginTop: '1.5rem' }}>

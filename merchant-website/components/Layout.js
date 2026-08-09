@@ -1,43 +1,40 @@
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import toast from 'react-hot-toast';
 import { authAPI } from '../services/api';
-
-// Must match the server's validators.MIN_PASSWORD_LENGTH — the client used to
-// check 6 while the input said 8 and the API rejected anything under 8.
-const MIN_PASSWORD_LENGTH = 8;
+import { MIN_PASSWORD_LENGTH } from '../lib/passwordPolicy';
+import { useMerchant } from '../lib/useMerchant';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 
 const navItems = [
   { href: '/dashboard', label: 'Dashboard', icon: '📊' },
   { href: '/employees', label: 'Employees', icon: '👥' },
   { href: '/clients', label: 'Clients', icon: '🏪' },
-  { href: '/inventory', label: 'Inventory', icon: '📦' },
+  { href: '/inventory', label: 'Catalogue', icon: '📦' },
   { href: '/orders', label: 'Orders', icon: '📋' },
 ];
 
 export default function Layout({ children }) {
   const router = useRouter();
-  const [merchant, setMerchant] = useState(null);
+  // Read straight from the cookie store rather than copied into state by an
+  // effect: same SSR-safe result, without the second render that correction
+  // used to cost on every page load.
+  const merchant = useMerchant();
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
   const [passwordLoading, setPasswordLoading] = useState(false);
 
-  useEffect(() => {
-    // Load merchant data after hydration so server & client HTML match
+  const handleLogout = async () => {
+    // The session cookie is HttpOnly, so only the server can clear it.
     try {
-      const data = Cookies.get('merchant_data');
-      if (data) {
-        setMerchant(JSON.parse(data));
-      }
+      await authAPI.signOut();
     } catch {
-      // Cookie not available
+      // Even if that fails, drop what we can and leave: a user who clicked
+      // logout must not be left looking at the dashboard.
     }
-  }, []);
-
-  const handleLogout = () => {
-    Cookies.remove('merchant_token');
     Cookies.remove('merchant_data');
+    Cookies.remove(FLAG_COOKIE);
     router.push('/login');
   };
 
@@ -53,11 +50,18 @@ export default function Layout({ children }) {
     }
     setPasswordLoading(true);
     try {
-      await authAPI.changePassword({
+      const res = await authAPI.changePassword({
         currentPassword: passwordForm.currentPassword,
         newPassword: passwordForm.newPassword,
       });
-      toast.success('Password changed successfully!');
+
+      // Changing the password ends every session opened with the old one,
+      // including this tab's. The proxy notices the replacement token in the
+      // response and swaps the HttpOnly cookie for it, so the next request
+      // does not 401 straight back to the login page — and the token still
+      // never passes through this page.
+
+      toast.success('Password changed. Other devices have been signed out.');
       setShowChangePassword(false);
       setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
     } catch (err) {

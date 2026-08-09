@@ -1,12 +1,13 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 
 export default function HomePage() {
   const router = useRouter();
 
   useEffect(() => {
-    const token = Cookies.get('merchant_token');
+    const token = Cookies.get(FLAG_COOKIE);
     if (token) {
       router.replace('/dashboard');
     } else {

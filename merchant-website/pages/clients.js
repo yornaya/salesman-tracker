@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 import toast from 'react-hot-toast';
 import Layout from '../components/Layout';
 import Pagination from '../components/Pagination';
@@ -8,7 +9,7 @@ import PhoneInput from '../components/PhoneInput';
 import LocationPicker from '../components/LocationPicker';
 import SortableTh from '../components/SortableTh';
 import { clientAPI } from '../services/api';
-import { getMerchantCountry } from '../lib/merchant';
+import { useMerchantCountry } from '../lib/useMerchant';
 import { toNational } from '../lib/countries';
 import { mediaUrl } from '../lib/media';
 
@@ -31,7 +32,9 @@ export default function ClientsPage() {
   const [search, setSearch] = useState('');
   const searchDebounce = useRef(null);
 
-  const [country, setCountry] = useState({ countryCode: 'IN', dialCode: '+91' });
+  // From the cookie store, not an effect: the dial code is right on the
+  // first render instead of correcting itself a moment later.
+  const country = useMerchantCountry();
 
   // Create / edit modal
   const [showModal, setShowModal] = useState(false);
@@ -48,23 +51,9 @@ export default function ClientsPage() {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
 
-  useEffect(() => {
-    if (!Cookies.get('merchant_token')) {
-      router.push('/login');
-      return;
-    }
-    setCountry(getMerchantCountry());
-    fetchClients(1);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Object URLs must be revoked or the blob leaks for the page's lifetime.
-  useEffect(() => {
-    return () => {
-      if (imagePreview?.startsWith('blob:')) URL.revokeObjectURL(imagePreview);
-    };
-  }, [imagePreview]);
-
+  // Declared above the effect that calls it. Below, the effect closed over a
+  // `const` still in its temporal dead zone — legal only because effects run
+  // after render, and the same shape as a crash this project already had.
   const fetchClients = async (p, searchTerm, dirOverride) => {
     try {
       const params = { page: p || page, limit: ITEMS_PER_PAGE };
@@ -82,6 +71,23 @@ export default function ClientsPage() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!Cookies.get(FLAG_COOKIE)) {
+      router.push('/login');
+      return;
+    }
+    fetchClients(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Object URLs must be revoked or the blob leaks for the page's lifetime.
+  useEffect(() => {
+    return () => {
+      if (imagePreview?.startsWith('blob:')) URL.revokeObjectURL(imagePreview);
+    };
+  }, [imagePreview]);
+
 
   const openCreate = () => {
     setEditing(null);

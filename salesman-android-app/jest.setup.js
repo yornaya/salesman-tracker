@@ -24,6 +24,37 @@ jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock')
 );
 
+// expo-secure-store, where the auth token lives.
+//
+// jest-expo's own mock accepts setItemAsync and then returns undefined from
+// getItemAsync — it never stores anything. Left as-is, every read misses,
+// authService quietly falls through to its AsyncStorage path, and the suite
+// reports green while the code that actually runs on a phone goes untested.
+// This is a real in-memory store so reads return what was written.
+global.__secureStore = new Map();
+jest.mock('expo-secure-store', () => ({
+  isAvailableAsync: jest.fn().mockResolvedValue(true),
+  setItemAsync: jest.fn(async (key, value) => {
+    global.__secureStore.set(key, String(value));
+  }),
+  getItemAsync: jest.fn(async (key) =>
+    global.__secureStore.has(key) ? global.__secureStore.get(key) : null
+  ),
+  deleteItemAsync: jest.fn(async (key) => {
+    global.__secureStore.delete(key);
+  }),
+}));
+
+// Screens read useSafeAreaInsets() to clear the status bar and the gesture
+// pill. Outside a SafeAreaProvider that hook throws, and tests render screens
+// on their own — this is the mock the library ships for exactly that.
+jest.mock('react-native-safe-area-context', () => {
+  // The shipped mock is a *default* export, so requiring it directly hands
+  // back { default: {...} } and every named import lands undefined.
+  const mock = require('react-native-safe-area-context/jest/mock');
+  return mock.default || mock;
+});
+
 // Keep test output readable — assertions cover behaviour, not log lines.
 jest.spyOn(console, 'log').mockImplementation(() => {});
 jest.spyOn(console, 'warn').mockImplementation(() => {});

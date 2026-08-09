@@ -10,16 +10,17 @@ import {
   ActivityIndicator,
   Modal,
   FlatList,
+  SectionList,
   Image,
   Dimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { orderAPI, inventoryAPI, clientAPI } from '../services/api';
+import { orderAPI, catalogAPI, clientAPI } from '../services/api';
 import { mediaUrl } from '../constants/media';
 
-// Matches the server's MAX_LIMIT — the picker asks for one bounded page.
-const PRODUCT_PICKER_LIMIT = 200;
+import { KIND_FILTERS, DEFAULT_KIND, KIND_ICON, groupByCategory } from '../constants/catalogue';
 
 // Mirrors the server's validator, so the field stops before a 400 does.
 const MAX_REMARKS = 500;
@@ -31,6 +32,7 @@ const DETAIL_IMAGE_SIZE = Math.min(SCREEN_WIDTH - 88, 300);
 
 export default function OrderScreen({ navigation }) {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   // Orders are placed against the merchant's vetted client book — a salesman
   // picks from it and cannot type client details of their own.
   const [selectedClient, setSelectedClient] = useState(null);
@@ -46,8 +48,9 @@ export default function OrderScreen({ navigation }) {
 
   // Product selection modal
   const [showProductPicker, setShowProductPicker] = useState(false);
-  const [allProducts, setAllProducts] = useState([]);
+  const [catalog, setCatalog] = useState([]);
   const [productPickerLoading, setProductPickerLoading] = useState(false);
+  const [kindFilter, setKindFilter] = useState(DEFAULT_KIND);
   const [addQuantity, setAddQuantity] = useState('1');
   const [productSearch, setProductSearch] = useState('');
 
@@ -56,8 +59,11 @@ export default function OrderScreen({ navigation }) {
   const [lastOrder, setLastOrder] = useState(null);
 
   useEffect(() => {
-    if (showProductPicker && allProducts.length === 0) {
-      fetchProducts();
+    // Every open, not just the first. Guarded on an empty catalogue this ran
+    // once per app launch, so anything the merchant added or repriced on the
+    // website stayed invisible here until the app was restarted.
+    if (showProductPicker) {
+      fetchCatalog();
     }
   }, [showProductPicker]);
 
@@ -82,22 +88,28 @@ export default function OrderScreen({ navigation }) {
     }
   };
 
-  const fetchProducts = async () => {
+  const fetchCatalog = async () => {
     setProductPickerLoading(true);
     try {
-      // Bounded read — the picker doesn't need an unbounded catalogue dump.
-      const res = await inventoryAPI.list({ page: 1, limit: PRODUCT_PICKER_LIMIT });
-      setAllProducts(res.data.products || []);
+      // Everything sellable, already priced by the server — including each
+      // bundle's discount and how many of it the parts on hand allow.
+      const res = await catalogAPI.list();
+      setCatalog(res.data.items || []);
     } catch (err) {
-      Alert.alert('Error', 'Failed to load products');
+      Alert.alert('Error', 'Failed to load the catalogue');
     } finally {
       setProductPickerLoading(false);
     }
   };
 
-  const addToCart = (product) => {
+  /**
+   * A cart line is identified by kind AND id: a service and a product could
+   * in principle share an id, and a bundle is a different line from the parts
+   * inside it.
+   */
+  const addToCart = (item) => {
     const qty = parseInt(addQuantity, 10) || 1;
-    const existing = cart.findIndex((item) => item.productId === product.product_id);
+    const existing = cart.findIndex((c) => c.kind === item.kind && c.id === item.id);
 
     if (existing >= 0) {
       const updated = [...cart];
@@ -110,9 +122,15 @@ export default function OrderScreen({ navigation }) {
       setCart([
         ...cart,
         {
-          productId: product.product_id,
-          productName: product.product_name,
-          price: product.price,
+          kind: item.kind,
+          id: item.id,
+          name: item.name,
+          price: item.price,
+          savings: item.savings,
+          // null for services and labour-only bundles: not stock-tracked,
+          // which is not the same as none left.
+          stock: item.stock,
+          components: item.components,
           quantity: String(qty),
         },
       ]);
@@ -160,7 +178,8 @@ export default function OrderScreen({ navigation }) {
     }
 
     const items = cart.map((item) => ({
-      productId: item.productId,
+      kind: item.kind,
+      id: item.id,
       quantity: parseInt(item.quantity, 10) || 1,
     }));
 
@@ -178,11 +197,13 @@ export default function OrderScreen({ navigation }) {
       setLastOrder({
         ...order,
         items: order.items.map((oi) => {
-          const cartItem = cart.find((c) => c.productId === oi.product_id);
+          const cartItem = cart.find(
+            (c) => c.id === (oi.product_id || oi.service_id || oi.bundle_id)
+          );
           return {
             ...oi,
-            product_name: cartItem?.productName || oi.product_name || 'Product',
-            unit_price: parseFloat(cartItem?.price || oi.unit_price || 0),
+            item_name: cartItem?.name || oi.item_name || 'Item',
+            unit_price: parseFloat(oi.unit_price ?? cartItem?.price ?? 0),
             quantity: parseInt(cartItem?.quantity || oi.quantity || 0, 10),
           };
         }),
@@ -213,7 +234,13 @@ export default function OrderScreen({ navigation }) {
   };
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: colors.bg }]} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={[styles.container, { backgroundColor: colors.bg }]}
+      contentContainerStyle={[
+        styles.content,
+        { paddingTop: insets.top + 12, paddingBottom: insets.bottom + 40 },
+      ]}
+    >
       <Text style={[styles.heading, { color: colors.text }]}>New Order</Text>
 
       {/* Client — chosen from the merchant's list, never typed */}
@@ -311,11 +338,22 @@ export default function OrderScreen({ navigation }) {
           </View>
         ) : (
           cart.map((item, index) => (
-            <View key={`${item.productId}-${index}`} style={[styles.cartItem, { borderBottomColor: colors.borderLight }]}>
+            <View key={`${item.kind}-${item.id}-${index}`} style={[styles.cartItem, { borderBottomColor: colors.borderLight }]}>
               <View style={{ flex: 1 }}>
-                <Text style={[styles.cartItemName, { color: colors.text }]}>{item.productName || 'Product'}</Text>
+                <Text style={[styles.cartItemName, { color: colors.text }]}>
+                  {KIND_ICON[item.kind] || ''} {item.name || 'Item'}
+                </Text>
                 {item.price && (
-                  <Text style={[styles.cartItemPrice, { color: colors.textMuted }]}>₹{parseFloat(item.price).toFixed(2)}</Text>
+                  <Text style={[styles.cartItemPrice, { color: colors.textMuted }]}>
+                    ₹{parseFloat(item.price).toFixed(2)}
+                    {parseFloat(item.savings || 0) > 0 &&
+                      ` · saves ₹${parseFloat(item.savings).toFixed(2)}`}
+                  </Text>
+                )}
+                {item.kind === 'bundle' && item.components?.length > 0 && (
+                  <Text style={[styles.cartItemBundle, { color: colors.textLight }]} numberOfLines={2}>
+                    {item.components.map((c) => `${c.name} ×${c.quantity}`).join(', ')}
+                  </Text>
                 )}
               </View>
               <TextInput
@@ -543,7 +581,7 @@ export default function OrderScreen({ navigation }) {
               <Text style={[styles.billHeading, { color: colors.text }]}>📋 Itemised Bill</Text>
               {(lastOrder?.items || []).map((item, idx) => (
                 <View key={idx} style={[styles.billRow, { borderBottomColor: colors.borderLight }]}>
-                  <Text style={[styles.billItemName, { color: colors.textSecondary }]}>{item.product_name || 'Product'}</Text>
+                  <Text style={[styles.billItemName, { color: colors.textSecondary }]}>{item.item_name || 'Item'}</Text>
                   <Text style={[styles.billQty, { color: colors.textMuted }]}>×{item.quantity}</Text>
                   <Text style={[styles.billPrice, { color: colors.text }]}>
                     ₹{(parseFloat(item.unit_price) * item.quantity).toFixed(2)}
@@ -570,7 +608,17 @@ export default function OrderScreen({ navigation }) {
       </Modal>
 
       {/* Product Selection Modal */}
-      <Modal visible={showProductPicker} animationType="slide" transparent>
+      {/* Translucent on both edges so the sheet owns the whole screen. An
+          Android modal window stops short of the system bars by default, and
+          the tab bar underneath then showed through and clipped the last row
+          of the list. */}
+      <Modal
+        visible={showProductPicker}
+        animationType="slide"
+        transparent
+        statusBarTranslucent
+        navigationBarTranslucent
+      >
         <View style={[styles.modalOverlayBottom, { backgroundColor: colors.modalOverlay }]}>
           <View style={[styles.modalContent, { backgroundColor: colors.bgCard }]}>
             <View style={[styles.modalHeader, { borderBottomColor: colors.borderLight }]}>
@@ -610,34 +658,96 @@ export default function OrderScreen({ navigation }) {
                   </View>
                 </View>
 
-                <FlatList
-                  data={(() => {
-                    const q = productSearch.trim().toLowerCase();
-                    return q
-                      ? allProducts.filter((p) =>
-                          p.product_name.toLowerCase().includes(q) ||
-                          (p.category && p.category.toLowerCase().includes(q))
-                        )
-                      : allProducts;
-                  })()}
-                  keyExtractor={(item) => item.product_id}
-                  style={styles.productList}
-                  renderItem={({ item }) => (
+                {/* Kind filter — parts, labour and bundles in one list, or one
+                    kind at a time. */}
+                <View style={styles.kindFilterRow}>
+                  {KIND_FILTERS.map((f) => (
                     <TouchableOpacity
-                      style={[styles.productOption, { borderBottomColor: colors.borderLight }]}
-                      onPress={() => addToCart(item)}
+                      key={f.key}
+                      onPress={() => setKindFilter(f.key)}
+                      style={[
+                        styles.kindChip,
+                        {
+                          backgroundColor: kindFilter === f.key ? colors.bgPrimaryLight : colors.bgSecondary,
+                          borderColor: kindFilter === f.key ? colors.borderPrimary : colors.border,
+                        },
+                      ]}
+                      accessibilityLabel={`Show ${f.label}`}
                     >
-                      <View style={styles.productOptionInfo}>
-                        <Text style={[styles.productOptionName, { color: colors.text }]}>{item.product_name}</Text>
-                        <Text style={[styles.productOptionDetail, { color: colors.textMuted }]}>
-                          ₹{parseFloat(item.price).toFixed(2)} · Stock: {item.quantity_available}
-                        </Text>
-                      </View>
-                      <Text style={[styles.productOptionAdd, { color: colors.primary }]}>+</Text>
+                      <Text
+                        style={[
+                          styles.kindChipText,
+                          { color: kindFilter === f.key ? colors.primary : colors.textMuted },
+                        ]}
+                      >
+                        {f.label}
+                      </Text>
                     </TouchableOpacity>
+                  ))}
+                </View>
+
+                <SectionList
+                  sections={(() => {
+                    const q = productSearch.trim().toLowerCase();
+                    const matching = catalog.filter((i) => {
+                      if (i.kind !== kindFilter) return false;
+                      if (!q) return true;
+                      return (
+                        i.name.toLowerCase().includes(q) ||
+                        (i.category && i.category.toLowerCase().includes(q))
+                      );
+                    });
+                    // Already in category-then-name order from the server.
+                    return groupByCategory(matching);
+                  })()}
+                  renderSectionHeader={({ section }) => (
+                    <Text style={[styles.pickerSectionHeader, { color: colors.textMuted, backgroundColor: colors.bgCard }]}>
+                      {section.title}
+                    </Text>
                   )}
+                  stickySectionHeadersEnabled
+                  keyExtractor={(item) => `${item.kind}-${item.id}`}
+                  style={styles.productList}
+                  // Scroll the last row clear of the gesture bar.
+                  contentContainerStyle={{ paddingBottom: insets.bottom + 16 }}
+                  renderItem={({ item }) => {
+                    // stock === null means not stock-tracked (labour), which is
+                    // very different from none left.
+                    const soldOut = item.stock === 0;
+                    return (
+                      <TouchableOpacity
+                        style={[styles.productOption, { borderBottomColor: colors.borderLight }, soldOut && styles.productOptionDisabled]}
+                        onPress={() => !soldOut && addToCart(item)}
+                        disabled={soldOut}
+                      >
+                        <View style={styles.productOptionInfo}>
+                          <Text style={[styles.productOptionName, { color: colors.text }]}>
+                            {KIND_ICON[item.kind]} {item.name}
+                          </Text>
+                          <Text style={[styles.productOptionDetail, { color: colors.textMuted }]}>
+                            ₹{parseFloat(item.price).toFixed(2)}
+                            {item.stock === null
+                              ? ''
+                              : ` · ${soldOut ? 'Out of stock' : `${item.stock} available`}`}
+                            {item.duration_minutes ? ` · ~${item.duration_minutes} min` : ''}
+                          </Text>
+                          {parseFloat(item.savings || 0) > 0 && (
+                            <Text style={[styles.productOptionSaving, { color: colors.success }]}>
+                              was ₹{parseFloat(item.list_total).toFixed(2)} — saves ₹{parseFloat(item.savings).toFixed(2)}
+                            </Text>
+                          )}
+                          {item.kind === 'bundle' && item.components?.length > 0 && (
+                            <Text style={[styles.productOptionBundle, { color: colors.textLight }]} numberOfLines={2}>
+                              {item.components.map((c) => `${c.name} ×${c.quantity}`).join(', ')}
+                            </Text>
+                          )}
+                        </View>
+                        <Text style={[styles.productOptionAdd, { color: soldOut ? colors.textLight : colors.primary }]}>+</Text>
+                      </TouchableOpacity>
+                    );
+                  }}
                   ListEmptyComponent={
-                    <Text style={[styles.modalEmptyText, { color: colors.textLight }]}>No products available</Text>
+                    <Text style={[styles.modalEmptyText, { color: colors.textLight }]}>Nothing to show here</Text>
                   }
                 />
               </>
@@ -661,7 +771,7 @@ function DetailRow({ label, value, mono, colors }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#f8fafc' },
-  content: { padding: 20, paddingBottom: 40 },
+  content: { paddingHorizontal: 20 },
   heading: { fontSize: 24, fontWeight: '700', color: '#0f172a', marginBottom: 20 },
   section: {
     backgroundColor: '#fff', borderRadius: 12, padding: 16, marginBottom: 16,
@@ -771,6 +881,16 @@ const styles = StyleSheet.create({
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center' },
   summaryScroll: { flex: 1 },
   summaryContent: { padding: 24, justifyContent: 'center', flexGrow: 1 },
+  cartItemBundle: { fontSize: 11, marginTop: 2, fontStyle: 'italic' },
+  kindFilterRow: { flexDirection: 'row', gap: 6, marginBottom: 10 },
+  kindChip: {
+    paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999, borderWidth: 1,
+  },
+  kindChipText: { fontSize: 12, fontWeight: '600' },
+  productOptionDisabled: { opacity: 0.45 },
+  productOptionSaving: { fontSize: 11, fontWeight: '600', marginTop: 2 },
+  productOptionBundle: { fontSize: 11, marginTop: 2, fontStyle: 'italic' },
+
   remarksInput: {
     borderWidth: 1, borderRadius: 8, padding: 12, fontSize: 15, minHeight: 76,
   },
@@ -816,7 +936,7 @@ const styles = StyleSheet.create({
 
   // Product selection modal
   modalOverlayBottom: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
-  modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 20, borderTopRightRadius: 20, maxHeight: '80%', paddingBottom: 32 },
+  modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 20, borderTopRightRadius: 20, maxHeight: '80%' },
   modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 20, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
   modalTitle: { fontSize: 18, fontWeight: '700', color: '#0f172a' },
   modalClose: { fontSize: 22, color: '#94a3b8', padding: 4 },
@@ -832,5 +952,9 @@ const styles = StyleSheet.create({
   productOptionName: { fontSize: 15, fontWeight: '500', color: '#0f172a' },
   productOptionDetail: { fontSize: 13, color: '#64748b', marginTop: 2 },
   productOptionAdd: { fontSize: 22, color: '#6366f1', fontWeight: '600', paddingLeft: 12 },
+  pickerSectionHeader: {
+    fontSize: 12, fontWeight: '700', textTransform: 'uppercase',
+    letterSpacing: 0.6, paddingVertical: 6, paddingHorizontal: 12,
+  },
   modalEmptyText: { textAlign: 'center', color: '#94a3b8', paddingVertical: 40 },
 });

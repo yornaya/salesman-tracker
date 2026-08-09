@@ -1,8 +1,9 @@
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
 import Layout from '../components/Layout';
+import { authAPI } from '../services/api';
 
 const mockPush = jest.fn();
 
@@ -21,7 +22,7 @@ describe('Layout', () => {
     expect(screen.getByText('SalesmanTracker')).toBeInTheDocument();
     expect(screen.getByText('Dashboard')).toBeInTheDocument();
     expect(screen.getByText('Employees')).toBeInTheDocument();
-    expect(screen.getByText('Inventory')).toBeInTheDocument();
+    expect(screen.getByText('Catalogue')).toBeInTheDocument();
     expect(screen.getByText('Orders')).toBeInTheDocument();
   });
 
@@ -72,13 +73,28 @@ describe('Layout', () => {
     expect(screen.queryByText('Test Store')).not.toBeInTheDocument();
   });
 
-  test('logs out and redirects to login', () => {
+  test('logs out through the server and redirects to login', async () => {
+    authAPI.signOut.mockResolvedValue({ data: {} });
     render(<Layout><p>Content</p></Layout>);
 
     fireEvent.click(screen.getByText('Logout'));
 
-    expect(Cookies.remove).toHaveBeenCalledWith('merchant_token');
+    // The session cookie is HttpOnly, so clearing it is the server's job —
+    // removing cookies here could never end the session on its own.
+    await waitFor(() => expect(authAPI.signOut).toHaveBeenCalled());
     expect(Cookies.remove).toHaveBeenCalledWith('merchant_data');
-    expect(mockPush).toHaveBeenCalledWith('/login');
+    expect(Cookies.remove).toHaveBeenCalledWith('merchant_signed_in');
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/login'));
+  });
+
+  test('still leaves the dashboard if signing out fails', async () => {
+    // A user who clicked logout must not be left looking at their data
+    // because the network was down.
+    authAPI.signOut.mockRejectedValue(new Error('offline'));
+    render(<Layout><p>Content</p></Layout>);
+
+    fireEvent.click(screen.getByText('Logout'));
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/login'));
   });
 });

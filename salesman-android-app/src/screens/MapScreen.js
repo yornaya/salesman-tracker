@@ -13,6 +13,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import MapView, { Marker } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useTheme } from '../context/ThemeContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import GeofenceBanner from '../components/GeofenceBanner';
+import GeofenceAlertPopup from '../components/GeofenceAlertPopup';
 import {
   startBackgroundTracking,
   stopBackgroundTracking,
@@ -22,14 +25,8 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { getCurrentPosition, watchPosition } from '../services/locationService';
 import { orderAPI, clientAPI } from '../services/api';
+import { todaySeconds, pastWeekSeconds, logToday, startSession, endSession } from '../utils/trackingTime';
 
-const SESSION_START_KEY = 'tracking_session_start';
-const CUMULATIVE_KEY = 'tracking_cumulative_seconds';
-const TRACKING_DATE_KEY = 'tracking_date';
-
-// Past week tracking keys
-const WEEKLY_TRACKING_KEY = 'tracking_weekly_log';
-const WEEKLY_LOG_DATE_KEY = 'tracking_weekly_log_date';
 
 const SCREEN_HEIGHT = Dimensions.get('window').height;
 const MAP_HEIGHT = SCREEN_HEIGHT * 0.42;
@@ -51,13 +48,9 @@ function formatCurrency(amount) {
   return `₹${Number(amount).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
 }
 
-function getTodayDateStr() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 export default function MapScreen() {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const mapRef = useRef(null);
   const timerRef = useRef(null);
   const [region, setRegion] = useState({
@@ -85,29 +78,11 @@ export default function MapScreen() {
 
   const computeDuration = useCallback(async () => {
     try {
-      const today = getTodayDateStr();
-      const storedDate = await AsyncStorage.getItem(TRACKING_DATE_KEY);
-
-      // Reset if it's a new day
-      if (storedDate !== today) {
-        await AsyncStorage.setItem(CUMULATIVE_KEY, '0');
-        await AsyncStorage.setItem(TRACKING_DATE_KEY, today);
-      }
-
-      const cumulativeStr = await AsyncStorage.getItem(CUMULATIVE_KEY);
-      const cumulative = parseInt(cumulativeStr, 10) || 0;
-
-      const sessionStartStr = await AsyncStorage.getItem(SESSION_START_KEY);
-      if (sessionStartStr) {
-        const sessionStart = parseInt(sessionStartStr, 10);
-        const now = Date.now();
-        const sessionElapsed = Math.floor((now - sessionStart) / 1000);
-        const total = cumulative + sessionElapsed;
-        // Cap at 24 hours (86400 seconds)
-        setTrackingDuration(Math.min(total, 86400));
-      } else {
-        setTrackingDuration(Math.min(cumulative, 86400));
-      }
+      // Splitting a session across midnight lives in trackingTime. This screen
+      // used to reset the day's counter here but leave the session anchored to
+      // yesterday, so the elapsed time was measured from the previous day and
+      // the 24-hour cap was what got displayed.
+      setTrackingDuration(await todaySeconds());
     } catch {
       // ignore
     }
@@ -116,50 +91,18 @@ export default function MapScreen() {
   // Compute past week tracking time (excluding today)
   const computePastWeek = useCallback(async () => {
     try {
-      const logStr = await AsyncStorage.getItem(WEEKLY_TRACKING_KEY);
-      if (!logStr) {
-        setPastWeekDuration(0);
-        return;
-      }
-      const log = JSON.parse(logStr);
-      const today = getTodayDateStr();
-      let total = 0;
-      for (const [date, seconds] of Object.entries(log)) {
-        if (date !== today) {
-          total += parseInt(seconds, 10) || 0;
-        }
-      }
-      setPastWeekDuration(total);
+      setPastWeekDuration(await pastWeekSeconds());
     } catch {
       setPastWeekDuration(0);
     }
   }, []);
 
-  // Merge start-of-session duration into today's log for weekly tracking
+  // Record today's total in the weekly log. Trimming to the history window
+  // and capping a day happen in trackingTime, so this and the reader above
+  // cannot disagree about what a day holds.
   const logTodayDuration = useCallback(async () => {
     try {
-      const cumulativeStr = await AsyncStorage.getItem(CUMULATIVE_KEY);
-      const cumulative = parseInt(cumulativeStr, 10) || 0;
-      const today = getTodayDateStr();
-
-      const logStr = await AsyncStorage.getItem(WEEKLY_TRACKING_KEY);
-      const log = logStr ? JSON.parse(logStr) : {};
-
-      // Keep only last 7 days
-      const sevenDaysAgo = new Date();
-      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-      const cutoff = `${sevenDaysAgo.getFullYear()}-${String(sevenDaysAgo.getMonth() + 1).padStart(2, '0')}-${String(sevenDaysAgo.getDate()).padStart(2, '0')}`;
-
-      const cleaned = {};
-      for (const [date, secs] of Object.entries(log)) {
-        if (date >= cutoff) {
-          cleaned[date] = secs;
-        }
-      }
-
-      cleaned[today] = cumulative;
-      await AsyncStorage.setItem(WEEKLY_TRACKING_KEY, JSON.stringify(cleaned));
-      await AsyncStorage.setItem(WEEKLY_LOG_DATE_KEY, today);
+      await logToday();
     } catch {}
   }, []);
 
@@ -362,34 +305,19 @@ export default function MapScreen() {
   const toggleTracking = async () => {
     try {
       if (tracking) {
-        const sessionStartStr = await AsyncStorage.getItem(SESSION_START_KEY);
-        if (sessionStartStr) {
-          const sessionStart = parseInt(sessionStartStr, 10);
-          const elapsed = Math.floor((Date.now() - sessionStart) / 1000);
-          const cumulativeStr = await AsyncStorage.getItem(CUMULATIVE_KEY);
-          const cumulative = parseInt(cumulativeStr, 10) || 0;
-          const newTotal = Math.min(cumulative + elapsed, 86400);
-          await AsyncStorage.setItem(CUMULATIVE_KEY, String(newTotal));
-        }
+        await endSession();
         await stopBackgroundTracking();
-        await AsyncStorage.removeItem(SESSION_START_KEY);
         setTracking(false);
         await computeDuration();
         await logTodayDuration();
         await computePastWeek();
       } else {
-        const today = getTodayDateStr();
-        const storedDate = await AsyncStorage.getItem(TRACKING_DATE_KEY);
-        if (storedDate !== today) {
-          await AsyncStorage.setItem(CUMULATIVE_KEY, '0');
-          await AsyncStorage.setItem(TRACKING_DATE_KEY, today);
-        }
-
         // Flush any queued locations from offline periods before starting fresh tracking
         await flushLocationQueue();
 
-        const now = Date.now();
-        await AsyncStorage.setItem(SESSION_START_KEY, String(now));
+        // startSession settles the day boundary before anchoring, so a shift
+        // begun the morning after an overnight one starts today at zero.
+        await startSession();
         await startBackgroundTracking();
         setTracking(true);
         await computeDuration();
@@ -409,7 +337,17 @@ export default function MapScreen() {
   }
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: colors.bg }]} bounces={false}>
+    <View style={{ flex: 1 }}>
+      <ScrollView
+        style={[styles.container, { backgroundColor: colors.bg }]}
+        // One place holds everything on this screen clear of the status bar.
+        contentContainerStyle={{ paddingTop: insets.top + 8, paddingBottom: insets.bottom + 16 }}
+        bounces={false}
+      >
+        {/* Stays for as long as the salesman is outside. Inline rather than
+            floating so it pushes the page down instead of covering it. */}
+        <GeofenceBanner />
+
       {/* Greeting */}
       <View style={[styles.greetingBar, { backgroundColor: colors.bgCard }]}>
         <View>
@@ -546,7 +484,14 @@ export default function MapScreen() {
       </View>
 
       <View style={{ height: 32 }} />
-    </ScrollView>
+      </ScrollView>
+
+      {/* Outside the ScrollView on purpose. An absolutely positioned child of a
+          scroll view is placed against its *content*, so in there this would
+          drift off with the scroll instead of holding its place on screen.
+          Dismissible — the pinned banner above keeps the fact visible. */}
+      <GeofenceAlertPopup />
+    </View>
   );
 }
 
@@ -577,7 +522,7 @@ const styles = StyleSheet.create({
 
   greetingBar: {
     backgroundColor: '#fff', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    paddingHorizontal: 20, paddingTop: 56, paddingBottom: 16, borderBottomLeftRadius: 20, borderBottomRightRadius: 20,
+    paddingHorizontal: 20, paddingTop: 16, paddingBottom: 16, borderBottomLeftRadius: 20, borderBottomRightRadius: 20,
     shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.06, shadowRadius: 6, elevation: 3,
   },
   greetingName: { fontSize: 22, fontWeight: '700', color: '#0f172a' },

@@ -391,6 +391,9 @@ describe('S5 — DELETE /api/inventory/:id (cross-tenant inventory)', () => {
 
   test('merchant1 can delete their own product', async () => {
     mockMerchantAuth(MERCHANT_1);
+    // 0. Inventory.bundlesContaining — a part inside a bundle cannot be
+    // deleted, so this is checked first. Empty: this one is free.
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     // 1. Inventory.findById — found (ownership check)
     mockQuery.mockResolvedValueOnce({
       rows: [{ product_id: PRODUCT_1, merchant_id: MERCHANT_1, product_name: 'My Product' }],
@@ -444,14 +447,22 @@ describe('Employee scoping — cross-tenant', () => {
 
   test('merchant1 cannot delete merchant2\'s employee', async () => {
     mockMerchantAuth(MERCHANT_1);
-    // Employee.delete only succeeds if merchant_id matches
-    mockQuery.mockResolvedValueOnce({ rowCount: 0 });
+    // Employee.findById is not merchant-scoped, so the controller checks the
+    // row it gets back. Handing it merchant2's employee is the point of the
+    // test: the ownership check, not the query, has to produce the 404.
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ employee_id: EMPLOYEE_2, merchant_id: MERCHANT_2, name: 'Other Employee' }],
+      rowCount: 1,
+    });
 
     const res = await request(app)
       .delete(`/api/employees/${EMPLOYEE_2}`)
       .set('Authorization', `Bearer ${merchant1Token}`);
 
     expect(res.status).toBe(404);
+    // A 404 with the DELETE already issued would be a deleted employee and a
+    // reassuring status code.
+    expect(issuedStatements().some((sql) => /DELETE FROM employees/i.test(sql))).toBe(false);
   });
 
   test('merchant1 cannot reset merchant2\'s employee password', async () => {

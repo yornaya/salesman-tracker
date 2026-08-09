@@ -1,0 +1,26 @@
+# Gitleaks configuration.
+#
+# The secret scan is the one CI check that blocks a merge, so this file exists
+# to keep it credible: every entry below is a specific string that is provably
+# not a credential. Nothing here is a path or directory exemption — a real key
+# committed to a test file is still a real key, and allowlisting `tests/`
+# wholesale would quietly turn the check off for the code most likely to
+# contain a hardcoded one.
+#
+# An inline `gitleaks:allow` comment is not enough on its own: the scan walks
+# history, so the un-annotated line in the commit that introduced it still
+# matches. Exemptions have to live here to apply to every commit.
+
+[extend]
+# Keep the full default ruleset; only add to it.
+useDefault = true
+
+[allowlist]
+description = "Fabricated tokens used to assert that bad input is rejected"
+regexes = [
+  # backend-server/tests/api.integration.test.js — a JWT header with the
+  # literal word "invalid" where the payload and signature belong. It exists
+  # so a test can assert the API rejects a malformed token; there is nothing
+  # to sign with and nothing to steal.
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.invalid''',
+]

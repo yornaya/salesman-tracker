@@ -1,5 +1,6 @@
 const { queryWithClient } = require('../config/db');
 const { queryPaginated } = require('../utils/pagination');
+const { likeTerm } = require('../utils/likeTerm');
 
 const Inventory = {
   /**
@@ -37,7 +38,7 @@ const Inventory = {
 
     if (search && search.trim()) {
       conditions.push(`(product_name ILIKE $2 OR category ILIKE $2)`);
-      params.push(`%${search.trim()}%`);
+      params.push(likeTerm(search));
     }
 
     return queryPaginated({
@@ -112,11 +113,13 @@ const Inventory = {
    */
   async delete(productId, merchantId, client) {
     const { rows } = await queryWithClient(
-      'DELETE FROM inventory WHERE product_id = $1 AND merchant_id = $2 RETURNING product_id',
+      'DELETE FROM inventory WHERE product_id = $1 AND merchant_id = $2 RETURNING product_id, product_name',
       [productId, merchantId],
       client
     );
-    return rows.length > 0;
+    // The row, not a boolean: callers need the name for the audit trail, and
+    // `null` is just as falsy for the "did anything happen" check.
+    return rows[0] || null;
   },
 
   /**
@@ -138,6 +141,23 @@ const Inventory = {
       throw new Error(`Insufficient stock for "${product.product_name}". Available: ${product.quantity_available}`);
     }
     return rows[0];
+  },
+
+  /**
+   * Bundles that would lose a component if this product were deleted.
+   * bundle_components cascades, so without this check deleting a part would
+   * silently change what every bundle containing it is.
+   */
+  async bundlesContaining(productId, merchantId) {
+    const sql = `
+      SELECT b.bundle_id, b.bundle_name
+      FROM bundle_components bc
+      JOIN bundles b ON bc.bundle_id = b.bundle_id
+      WHERE bc.product_id = $1 AND b.merchant_id = $2
+      ORDER BY LOWER(b.bundle_name)
+    `;
+    const { rows } = await queryWithClient(sql, [productId, merchantId]);
+    return rows;
   },
 
   /**

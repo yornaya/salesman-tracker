@@ -3,6 +3,7 @@ import { NavigationContainer, createNavigationContainerRef } from '@react-naviga
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Text } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
 
 export const navigationRef = createNavigationContainerRef();
@@ -33,8 +34,12 @@ function TabIcon({ label, focused }) {
   );
 }
 
+// The bar itself, before anything the system reserves underneath it.
+const TAB_BAR_HEIGHT = 60;
+
 function MainTabs() {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
 
   return (
     <Tab.Navigator
@@ -46,9 +51,12 @@ function MainTabs() {
           backgroundColor: colors.tabBarBg,
           borderTopWidth: 1,
           borderTopColor: colors.tabBarBorder,
-          paddingBottom: 8,
+          // Grow by whatever the system reserves at the bottom — the gesture
+          // pill on a gesture-nav phone, nothing on a button-nav one. A fixed
+          // height put the labels underneath the pill.
+          paddingBottom: 8 + insets.bottom,
           paddingTop: 8,
-          height: 60,
+          height: TAB_BAR_HEIGHT + insets.bottom,
         },
         tabBarLabelStyle: {
           fontSize: 11,

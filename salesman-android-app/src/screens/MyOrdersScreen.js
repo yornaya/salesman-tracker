@@ -11,6 +11,7 @@ import {
   Modal,
   ScrollView,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
 import { orderAPI } from '../services/api';
 
@@ -51,6 +52,7 @@ function formatDateTime(dateStr) {
 
 export default function MyOrdersScreen() {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -148,7 +150,7 @@ export default function MyOrdersScreen() {
           <View style={styles.itemsPreview}>
             {(item.items || []).slice(0, 2).map((oi, idx) => (
               <Text key={idx} style={[styles.itemLine, { color: colors.textSecondary }]} numberOfLines={1}>
-                • {oi.product_name || 'Product'} × {oi.quantity}
+                • {oi.item_name || 'Item'} × {oi.quantity}
               </Text>
             ))}
             {(item.items || []).length > 2 && (
@@ -209,7 +211,7 @@ export default function MyOrdersScreen() {
   }
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.bg }]}>
+    <View style={[styles.container, { backgroundColor: colors.bg, paddingTop: insets.top + 12 }]}>
       <Text style={[styles.heading, { color: colors.text }]}>My Orders</Text>
 
       {/* Search */}
@@ -234,7 +236,8 @@ export default function MyOrdersScreen() {
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />
         }
-        contentContainerStyle={styles.list}
+        // Clear the tab bar and the gesture pill below it.
+        contentContainerStyle={[styles.list, { paddingBottom: insets.bottom + 32 }]}
         ListEmptyComponent={
           <View style={[styles.center, { backgroundColor: colors.bg }]}>
             <Text style={[styles.emptyText, { color: colors.textLight }]}>No orders yet</Text>
@@ -358,7 +361,7 @@ export default function MyOrdersScreen() {
                   <View key={idx} style={[styles.detailItemRow, { borderBottomColor: colors.borderLight }]}>
                     <View style={styles.detailItemInfo}>
                       <Text style={[styles.detailItemName, { color: colors.text }]}>
-                        {item.product_name || 'Product'}
+                        {item.item_name || 'Item'}
                       </Text>
                       <Text style={[styles.detailItemQty, { color: colors.textMuted }]}>
                         × {item.quantity}
@@ -439,12 +442,12 @@ function TimelineAndroid({ icon, label, subtitle, time, isActive, colors }) {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, paddingTop: 16 },
+  container: { flex: 1 },
   heading: { fontSize: 24, fontWeight: '700', paddingHorizontal: 20, marginBottom: 12 },
   inputLabel: { fontSize: 13, fontWeight: '600', marginHorizontal: 16, marginBottom: 6 },
   searchContainer: { paddingHorizontal: 16, marginBottom: 8 },
   searchInput: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10, fontSize: 15 },
-  list: { padding: 16, paddingBottom: 32 },
+  list: { padding: 16 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingVertical: 60 },
   emptyText: { fontSize: 15 },
 

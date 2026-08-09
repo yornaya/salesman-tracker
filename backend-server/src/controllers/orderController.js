@@ -5,6 +5,8 @@ const Inventory = require('../models/Inventory');
 const Client = require('../models/Client');
 const { parsePagination, paginatedResponse } = require('../utils/pagination');
 const { buildOrderBy, TEXT } = require('../utils/sorting');
+const { resolveLine, stockToRestore, OrderLineError } = require('../utils/orderLines');
+const { auditFromRequest, ACTIONS } = require('../utils/audit');
 
 /**
  * Sortable order columns. `items` and `total` live in order_items, so they are
@@ -27,16 +29,44 @@ const SORTABLE = {
 };
 
 /**
- * Return every item's quantity to stock. Called when an order is cancelled or
- * when its item list is being replaced.
+ * Return whatever an order's lines are holding to stock. Called when an order
+ * is cancelled or when its item list is being replaced.
  *
- * Items whose product has since been deleted carry product_id = NULL; those are
- * silently skipped by Inventory.restoreStock.
+ * The three kinds give back different things: a product line gives back
+ * itself, a service line gives back nothing, and a bundle line gives back each
+ * of the components it consumed. stockToRestore works that out; items whose
+ * product has since been deleted carry product_id = NULL and are skipped by
+ * Inventory.restoreStock.
  */
 async function restoreItemStock(items, merchantId, client) {
-  for (const item of items) {
-    await Inventory.restoreStock(item.product_id, merchantId, item.quantity, client);
+  const componentsByItem = await OrderItem.componentsForItems(
+    items.filter((i) => i.item_kind === 'bundle').map((i) => i.order_item_id),
+    client
+  );
+
+  for (const move of stockToRestore(items, componentsByItem)) {
+    await Inventory.restoreStock(move.productId, merchantId, move.quantity, client);
   }
+}
+
+/**
+ * Price and reserve one requested line, then write it down.
+ * Shared by placing an order and by replacing an order's items.
+ */
+async function writeOrderLine(orderId, raw, merchantId, client) {
+  const line = await resolveLine(raw, merchantId, client);
+
+  for (const move of line.stockMoves) {
+    await Inventory.deductStock(move.productId, merchantId, move.quantity, client);
+  }
+
+  const orderItem = await OrderItem.create({ orderId, ...line }, client);
+
+  if (line.components) {
+    await OrderItem.createComponents(orderItem.order_item_id, line.components, client);
+  }
+
+  return { ...orderItem, components: line.components || [] };
 }
 
 const orderController = {
@@ -68,19 +98,7 @@ const orderController = {
 
         const orderItems = [];
         for (const item of items) {
-          const { productId, quantity } = item;
-          const updated = await Inventory.deductStock(productId, merchantId, quantity, client);
-          const orderItem = await OrderItem.create(
-            {
-              orderId: order.order_id,
-              productId,
-              quantity,
-              unitPrice: updated.price,
-              productName: updated.product_name,
-            },
-            client
-          );
-          orderItems.push(orderItem);
+          orderItems.push(await writeOrderLine(order.order_id, item, merchantId, client));
         }
 
         return { order, items: orderItems };
@@ -99,6 +117,11 @@ const orderController = {
     } catch (err) {
       console.error('Place order error:', err.message);
 
+      // A rejected line already carries the right status and a message naming
+      // the item, so it is passed straight through.
+      if (err instanceof OrderLineError) {
+        return res.status(err.status).json({ error: err.message });
+      }
       if (err.message.includes('Insufficient stock')) {
         return res.status(400).json({ error: err.message });
       }
@@ -325,18 +348,7 @@ const orderController = {
 
         const newItems = [];
         for (const item of items) {
-          const quantity = parseInt(item.quantity, 10);
-          const updated = await Inventory.deductStock(item.productId, merchantId, quantity, client);
-          newItems.push(await OrderItem.create(
-            {
-              orderId,
-              productId: item.productId,
-              quantity,
-              unitPrice: updated.price,
-              productName: updated.product_name,
-            },
-            client
-          ));
+          newItems.push(await writeOrderLine(orderId, item, merchantId, client));
         }
 
         order = await Order.touch(orderId, client) || order;
@@ -353,6 +365,9 @@ const orderController = {
       res.json({ message: 'Order updated.', order: result.order });
     } catch (err) {
       console.error('Update order error:', err.message);
+      if (err instanceof OrderLineError) {
+        return res.status(err.status).json({ error: err.message });
+      }
       if (err.message.includes('Insufficient stock')) {
         return res.status(400).json({ error: err.message });
       }
@@ -374,6 +389,12 @@ const orderController = {
           error: 'Order not found or cannot be deleted (only delivered/cancelled orders can be deleted).',
         });
       }
+      await auditFromRequest(req, {
+        action: ACTIONS.ORDER_DELETE,
+        entityType: 'order',
+        entityId: req.params.id,
+      });
+
       res.json({ message: 'Order deleted.' });
     } catch (err) {
       console.error('Delete order error:', err.message);

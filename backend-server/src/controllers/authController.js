@@ -1,7 +1,8 @@
 const Merchant = require('../models/Merchant');
 const Employee = require('../models/Employee');
 const { hashPassword, comparePassword } = require('../utils/hashPassword');
-const { generateToken } = require('../utils/jwtHelper');
+const { generateToken, generateSocketToken } = require('../utils/jwtHelper');
+const { lockState, nextFailureState, describeWait } = require('../utils/loginThrottle');
 const { getCountry, DEFAULT_COUNTRY_CODE } = require('../utils/countries');
 const { toE164 } = require('../utils/phoneNumber');
 
@@ -58,7 +59,11 @@ const authController = {
         dialCode: country.dialCode,
       });
 
-      const token = generateToken({ id: merchant.merchant_id, role: 'merchant' });
+      const token = generateToken({
+        id: merchant.merchant_id,
+        role: 'merchant',
+        tokenVersion: merchant.token_version,
+      });
 
       res.status(201).json({
         message: 'Merchant account created successfully.',
@@ -79,6 +84,31 @@ const authController = {
     }
   },
 
+  // ─── SOCKET TOKEN ────────────────────────────────────────────────────
+  /**
+   * A one-minute token that can open a Socket.io connection and nothing else.
+   *
+   * The dashboard's real token lives in an httpOnly cookie that page scripts
+   * cannot read. A Socket.io handshake needs a token in JavaScript, so this is
+   * what the page asks for — narrow enough that having it is close to
+   * worthless, and expired long before anyone could reuse it.
+   */
+  async socketToken(req, res) {
+    try {
+      const account = req.authRole === 'merchant' ? req.merchant : req.employee;
+      const token = generateSocketToken({
+        id: req.authRole === 'merchant' ? req.merchantId : req.employeeId,
+        role: req.authRole,
+        tokenVersion: account?.token_version,
+      });
+
+      res.json({ token });
+    } catch (err) {
+      console.error('Socket token error:', err.message);
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  },
+
   // ─── MERCHANT LOGIN ──────────────────────────────────────────────────
   async loginMerchant(req, res) {
     try {
@@ -89,12 +119,33 @@ const authController = {
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
 
+      // Checked before the password is compared: once an account is in
+      // backoff, there is nothing to learn from another guess, and skipping
+      // bcrypt is also what keeps a flood of attempts from costing real work.
+      const lock = lockState(merchant);
+      if (lock.locked) {
+        return res.status(429).json({
+          error: `Too many failed attempts. Try again in ${describeWait(lock.retryAfterMs)}.`,
+          code: 'ACCOUNT_THROTTLED',
+        });
+      }
+
       const valid = await comparePassword(password, merchant.password_hash);
       if (!valid) {
+        const next = nextFailureState(merchant);
+        await Merchant.recordFailedLogin(merchant.merchant_id, next.attempts, next.lockedUntil);
+        // Same message as an unknown address: which of the two it was is not
+        // the client's business.
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
 
-      const token = generateToken({ id: merchant.merchant_id, role: 'merchant' });
+      await Merchant.clearLoginFailures(merchant.merchant_id);
+
+      const token = generateToken({
+        id: merchant.merchant_id,
+        role: 'merchant',
+        tokenVersion: merchant.token_version,
+      });
 
       res.json({
         message: 'Login successful.',
@@ -135,16 +186,35 @@ const authController = {
         return res.status(401).json({ error: INVALID_EMPLOYEE_CREDENTIALS });
       }
 
+      // Before the password comparison, as on the merchant path: nothing is
+      // learned from another guess while the account is in backoff, and the
+      // bcrypt work is skipped along with it.
+      const lock = lockState(employee);
+      if (lock.locked) {
+        return res.status(429).json({
+          error: `Too many failed attempts. Try again in ${describeWait(lock.retryAfterMs)}.`,
+          code: 'ACCOUNT_THROTTLED',
+        });
+      }
+
       const valid = await comparePassword(password, employee.password_hash);
       if (!valid) {
+        const next = nextFailureState(employee);
+        await Employee.recordFailedLogin(employee.employee_id, next.attempts, next.lockedUntil);
         return res.status(401).json({ error: INVALID_EMPLOYEE_CREDENTIALS });
       }
+
+      await Employee.clearLoginFailures(employee.employee_id);
 
       if (employee.status !== 'active') {
         return res.status(403).json({ error: 'Account is not active. Contact your merchant.' });
       }
 
-      const token = generateToken({ id: employee.employee_id, role: 'employee' });
+      const token = generateToken({
+        id: employee.employee_id,
+        role: 'employee',
+        tokenVersion: employee.token_version,
+      });
 
       res.json({
         message: 'Login successful.',
@@ -208,9 +278,23 @@ const authController = {
       }
 
       const passwordHash = await hashPassword(newPassword);
-      await Merchant.updatePassword(merchantId, passwordHash);
+      const tokenVersion = await Merchant.updatePassword(merchantId, passwordHash);
 
-      res.json({ message: 'Password updated successfully.' });
+      // updatePassword bumps token_version, so the caller's own token is now
+      // stale too. Issuing a replacement is what keeps "change my password"
+      // from logging the merchant out of the tab they did it in, while every
+      // other session — including one opened with the old password by someone
+      // else — is over.
+      const token = generateToken({
+        id: merchantId,
+        role: 'merchant',
+        tokenVersion,
+      });
+
+      res.json({
+        message: 'Password updated successfully. Other devices have been signed out.',
+        token,
+      });
     } catch (err) {
       console.error('Change merchant password error:', err.message);
       res.status(500).json({ error: 'Internal server error.' });
@@ -236,9 +320,16 @@ const authController = {
       }
 
       const passwordHash = await hashPassword(newPassword);
-      await Employee.updatePassword(employeeId, passwordHash);
+      const tokenVersion = await Employee.updatePassword(employeeId, passwordHash);
 
-      res.json({ message: 'Password updated successfully.' });
+      // The bump ends every other session this salesman has open. Handing back
+      // a replacement keeps them signed in on the phone they are holding.
+      const token = generateToken({ id: employeeId, role: 'employee', tokenVersion });
+
+      res.json({
+        message: 'Password updated successfully. Other devices have been signed out.',
+        token,
+      });
     } catch (err) {
       console.error('Change employee password error:', err.message);
       res.status(500).json({ error: 'Internal server error.' });

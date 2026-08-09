@@ -1,6 +1,8 @@
 const LocationLog = require('../models/LocationLog');
 const Employee = require('../models/Employee');
+const GeofenceEvent = require('../models/GeofenceEvent');
 const { parsePagination, paginatedResponse } = require('../utils/pagination');
+const { evaluateGeofence } = require('../utils/geofence');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -83,9 +85,94 @@ const locationController = {
       const io = req.app.get('io');
       locationController.emitLocationUpdate(io, employeeId, log);
 
-      res.status(201).json({ message: 'Location recorded.', log });
+      const geofence = await locationController.applyGeofence(
+        io, req.employee, { latitude, longitude }
+      );
+
+      // The response carries the verdict so the app can raise its own alert
+      // off the back of the ping it just sent, with no extra round-trip.
+      res.status(201).json({ message: 'Location recorded.', log, geofence });
     } catch (err) {
       console.error('Report location error:', err.message);
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  },
+
+  /**
+   * Check a ping against the salesman's working area and, if it matters, tell
+   * both sides.
+   *
+   * Returns the shape the app needs to decide whether to show its banner:
+   * { fenced, outside, distanceM, radiusM, transition, alert }.
+   * Never throws — a geofence problem must not cost the merchant the position
+   * update itself, which has already been recorded by this point.
+   */
+  async applyGeofence(io, employee, ping) {
+    try {
+      const verdict = evaluateGeofence(employee, ping);
+      if (!verdict.fenced) return { fenced: false, outside: false };
+
+      if (verdict.transition === 'left') {
+        await GeofenceEvent.open({
+          employeeId: employee.employee_id,
+          latitude: ping.latitude,
+          longitude: ping.longitude,
+          distanceM: verdict.distanceM,
+          radiusM: verdict.radiusM,
+        });
+      } else if (verdict.transition === 'returned') {
+        await GeofenceEvent.close(employee.employee_id);
+      }
+
+      // Persist the new side of the boundary, and stamp the alert clock only
+      // when something was actually sent.
+      if (verdict.transition !== 'none' || verdict.shouldAlert) {
+        await Employee.setGeofenceState(
+          employee.employee_id, verdict.outside, verdict.shouldAlert
+        );
+      }
+
+      if (io && (verdict.shouldAlert || verdict.transition === 'returned')) {
+        const event = verdict.transition === 'returned' ? 'geofence:returned' : 'geofence:breach';
+        io.to(`merchant-${employee.merchant_id}`).emit(event, {
+          employeeId: employee.employee_id,
+          employeeName: employee.name,
+          latitude: ping.latitude,
+          longitude: ping.longitude,
+          distanceM: verdict.distanceM,
+          radiusM: verdict.radiusM,
+          // How far past the boundary, which is the number a merchant reads.
+          overshootM: Math.max(0, verdict.distanceM - verdict.radiusM),
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      return {
+        fenced: true,
+        outside: verdict.outside,
+        distanceM: verdict.distanceM,
+        radiusM: verdict.radiusM,
+        transition: verdict.transition,
+        // Tells the app whether to raise a notification now, as opposed to
+        // merely knowing it is outside.
+        alert: verdict.shouldAlert || verdict.transition === 'returned',
+      };
+    } catch (err) {
+      console.error('Geofence evaluation error:', err.message);
+      return { fenced: false, outside: false };
+    }
+  },
+
+  // ─── GEOFENCE HISTORY (merchant) ─────────────────────────────────────
+  async getGeofenceEvents(req, res) {
+    try {
+      const [recent, open] = await Promise.all([
+        GeofenceEvent.recentByMerchant(req.merchantId),
+        GeofenceEvent.openByMerchant(req.merchantId),
+      ]);
+      res.json({ events: recent, open });
+    } catch (err) {
+      console.error('Get geofence events error:', err.message);
       res.status(500).json({ error: 'Internal server error.' });
     }
   },

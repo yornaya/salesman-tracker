@@ -1,4 +1,4 @@
-const { verifyToken } = require('../utils/jwtHelper');
+const { verifyToken, tokenMatchesAccount, SOCKET_SCOPE } = require('../utils/jwtHelper');
 const Merchant = require('../models/Merchant');
 const Employee = require('../models/Employee');
 
@@ -25,17 +25,36 @@ function decodeOrReject(req, res) {
     return null;
   }
 
+  // A socket token is handed to page JavaScript on purpose, so it must buy
+   // nothing here. Without this check it would be an ordinary access token
+   // with a short life, and the httpOnly cookie would be pointless.
+  if (payload.scope === SOCKET_SCOPE) {
+    res.status(401).json({ error: 'This token cannot be used for API requests.', code: 'TOKEN_WRONG_SCOPE' });
+    return null;
+  }
+
   return payload;
 }
 
 /**
  * Load the merchant behind a decoded token and attach it to the request.
+ *
+ * Takes the whole payload rather than just the id so the token's version can
+ * be checked against the row — the row is loaded here either way, so
+ * revocation costs nothing beyond the comparison.
+ *
  * @returns {Promise<boolean>} whether the request may continue
  */
-async function attachMerchant(req, res, merchantId) {
-  const merchant = await Merchant.findById(merchantId);
+async function attachMerchant(req, res, decoded) {
+  const merchant = await Merchant.findById(decoded.id);
   if (!merchant) {
     res.status(401).json({ error: 'Merchant account not found.', code: 'ACCOUNT_NOT_FOUND' });
+    return false;
+  }
+  if (!tokenMatchesAccount(decoded, merchant)) {
+    // Deliberately the same shape as an expiry: from the client's side this
+    // is the same event — the session is over and it should sign in again.
+    res.status(401).json({ error: 'Your session has ended. Please sign in again.', code: 'TOKEN_REVOKED' });
     return false;
   }
 
@@ -49,10 +68,14 @@ async function attachMerchant(req, res, merchantId) {
  * Load the employee behind a decoded token and attach it to the request.
  * @returns {Promise<boolean>} whether the request may continue
  */
-async function attachEmployee(req, res, employeeId) {
-  const employee = await Employee.findById(employeeId);
+async function attachEmployee(req, res, decoded) {
+  const employee = await Employee.findById(decoded.id);
   if (!employee) {
     res.status(401).json({ error: 'Employee account not found.', code: 'ACCOUNT_NOT_FOUND' });
+    return false;
+  }
+  if (!tokenMatchesAccount(decoded, employee)) {
+    res.status(401).json({ error: 'Your session has ended. Please sign in again.', code: 'TOKEN_REVOKED' });
     return false;
   }
   if (employee.status !== 'active') {
@@ -79,7 +102,7 @@ async function authenticateMerchant(req, res, next) {
     return res.status(401).json({ error: 'Invalid token role.', code: 'TOKEN_INVALID' });
   }
 
-  if (await attachMerchant(req, res, decoded.id)) next();
+  if (await attachMerchant(req, res, decoded)) next();
 }
 
 /**
@@ -94,7 +117,7 @@ async function authenticateEmployee(req, res, next) {
     return res.status(401).json({ error: 'Invalid token role.', code: 'TOKEN_INVALID' });
   }
 
-  if (await attachEmployee(req, res, decoded.id)) next();
+  if (await attachEmployee(req, res, decoded)) next();
 }
 
 /**
@@ -106,12 +129,12 @@ async function authenticateBoth(req, res, next) {
   if (!decoded) return;
 
   if (decoded.role === 'merchant') {
-    if (await attachMerchant(req, res, decoded.id)) next();
+    if (await attachMerchant(req, res, decoded)) next();
     return;
   }
 
   if (decoded.role === 'employee') {
-    if (await attachEmployee(req, res, decoded.id)) next();
+    if (await attachEmployee(req, res, decoded)) next();
     return;
   }
 

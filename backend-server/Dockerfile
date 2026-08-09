@@ -51,6 +51,9 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --chown=appuser:appgroup package.json ./
 COPY --chown=appuser:appgroup src ./src
 COPY --chown=appuser:appgroup migrations ./migrations
+# Operator tooling: the only way back in for a merchant who has lost
+# their password, since there is no self-service reset.
+COPY --chown=appuser:appgroup scripts ./scripts
 
 # Same reasoning as the dev stage: the uploads volume inherits this ownership.
 RUN mkdir -p /app/uploads && chown appuser:appgroup /app /app/uploads

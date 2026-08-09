@@ -11,7 +11,7 @@ import React from 'react';
 import { render, fireEvent, waitFor, screen } from '@testing-library/react-native';
 import { ThemeProvider } from '../src/context/ThemeContext';
 import OrderScreen from '../src/screens/OrderScreen';
-import { clientAPI, inventoryAPI, orderAPI } from '../src/services/api';
+import { clientAPI, catalogAPI, orderAPI } from '../src/services/api';
 
 // The first render in a React Native suite pays a one-off cost detecting host
 // component names and warming the transform cache.
@@ -19,7 +19,7 @@ jest.setTimeout(30000);
 
 jest.mock('../src/services/api', () => ({
   clientAPI: { list: jest.fn() },
-  inventoryAPI: { list: jest.fn() },
+  catalogAPI: { list: jest.fn() },
   orderAPI: { placeOrder: jest.fn() },
 }));
 
@@ -34,12 +34,19 @@ const CLIENT = {
   is_active: true,
 };
 
+// A catalogue entry, not an inventory row: the order screen now builds from
+// products, services and bundles through one endpoint.
 const PRODUCT = {
-  product_id: 'prod-1',
-  product_name: 'Anchor Bolt',
+  kind: 'product',
+  id: 'prod-1',
+  name: 'Anchor Bolt',
   category: 'Hardware',
   price: '12.50',
-  quantity_available: 40,
+  list_total: '12.50',
+  savings: '0.00',
+  stock: 40,
+  duration_minutes: null,
+  components: null,
 };
 
 const renderScreen = () =>
@@ -57,8 +64,9 @@ async function buildOrder() {
   fireEvent.press(screen.getAllByText(CLIENT.business_name)[0]);
 
   fireEvent.press(screen.getByText('Browse & Add Products'));
-  await waitFor(() => expect(screen.getAllByText(PRODUCT.product_name).length).toBeGreaterThan(0));
-  fireEvent.press(screen.getAllByText(PRODUCT.product_name)[0]);
+  // The name is rendered with a kind icon in front of it, so match loosely.
+  await waitFor(() => expect(screen.getAllByText(new RegExp(PRODUCT.name)).length).toBeGreaterThan(0));
+  fireEvent.press(screen.getAllByText(new RegExp(PRODUCT.name))[0]);
 }
 
 const placeOrder = () =>
@@ -69,13 +77,13 @@ const payload = () => orderAPI.placeOrder.mock.calls[0][0];
 beforeEach(() => {
   jest.clearAllMocks();
   clientAPI.list.mockResolvedValue({ data: { clients: [CLIENT] } });
-  inventoryAPI.list.mockResolvedValue({ data: { products: [PRODUCT] } });
+  catalogAPI.list.mockResolvedValue({ data: { items: [PRODUCT] } });
   orderAPI.placeOrder.mockResolvedValue({
     data: {
       order: {
         order_id: 'order-1',
         created_at: new Date().toISOString(),
-        items: [{ product_id: PRODUCT.product_id, quantity: 1, unit_price: '12.50' }],
+        items: [{ item_kind: 'product', product_id: PRODUCT.id, quantity: 1, unit_price: '12.50' }],
       },
     },
   });
@@ -171,7 +179,8 @@ describe('placing an order', () => {
 
     await waitFor(() => expect(orderAPI.placeOrder).toHaveBeenCalled());
     expect(payload().clientId).toBe(CLIENT.client_id);
-    expect(payload().items).toEqual([{ productId: PRODUCT.product_id, quantity: 1 }]);
+    // Lines name their kind now, so one order can mix parts, labour and bundles.
+    expect(payload().items).toEqual([{ kind: 'product', id: PRODUCT.id, quantity: 1 }]);
   });
 });
 
@@ -183,7 +192,7 @@ describe('the confirmation summary', () => {
           order_id: 'order-1',
           created_at: new Date().toISOString(),
           remarks: 'Shop shut, left with the neighbour',
-          items: [{ product_id: PRODUCT.product_id, quantity: 1, unit_price: '12.50' }],
+          items: [{ item_kind: 'product', product_id: PRODUCT.id, quantity: 1, unit_price: '12.50' }],
         },
       },
     });

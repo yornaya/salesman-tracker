@@ -13,23 +13,24 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
 import { authAPI } from '../services/api';
+import { saveToken } from '../services/authService';
+import { endSession } from '../utils/trackingTime';
 import PhoneInput from '../components/PhoneInput';
 import { DEFAULT_COUNTRY_CODE, dialCodeFor, toNational } from '../constants/countries';
-
-const SESSION_START_KEY = 'tracking_session_start';
-const CUMULATIVE_KEY = 'tracking_cumulative_seconds';
 
 // Must match the server's validators.MIN_PASSWORD_LENGTH. The old copy of this
 // form on the Home tab checked 6, so users hit a server 400 after passing
 // client-side validation.
-const MIN_PASSWORD_LENGTH = 8;
+const MIN_PASSWORD_LENGTH = 12;
 
 const EMPTY_PASSWORD_FORM = { currentPassword: '', newPassword: '', confirmPassword: '' };
 
 export default function ProfileScreen() {
   const { isDark, colors, toggleTheme } = useTheme();
+  const insets = useSafeAreaInsets();
   const [employee, setEmployee] = useState(null);
   const [editing, setEditing] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -108,11 +109,18 @@ export default function ProfileScreen() {
     }
     setPasswordLoading(true);
     try {
-      await authAPI.changePassword({
+      const res = await authAPI.changePassword({
         currentPassword: passwordForm.currentPassword,
         newPassword: passwordForm.newPassword,
       });
-      Alert.alert('Success', 'Password changed successfully!');
+
+      // The change ends every session opened with the old password, this
+      // phone's included. Storing the replacement the server sends back is
+      // what keeps the next request from bouncing the salesman to the login
+      // screen straight after a change that succeeded.
+      if (res.data?.token) await saveToken(res.data.token);
+
+      Alert.alert('Success', 'Password changed. Other devices have been signed out.');
       setShowChangePassword(false);
       setPasswordForm(EMPTY_PASSWORD_FORM);
     } catch (err) {
@@ -129,16 +137,10 @@ export default function ProfileScreen() {
         text: 'Logout',
         style: 'destructive',
         onPress: async () => {
-          // Fold the in-progress session into the cumulative total before
-          // stopping, so the timer doesn't lose it.
+          // Fold the in-progress session into today's total before stopping,
+          // so the timer doesn't lose it.
           try {
-            const sessionStartStr = await AsyncStorage.getItem(SESSION_START_KEY);
-            if (sessionStartStr) {
-              const elapsed = Math.floor((Date.now() - parseInt(sessionStartStr, 10)) / 1000);
-              const cumulative = parseInt(await AsyncStorage.getItem(CUMULATIVE_KEY), 10) || 0;
-              await AsyncStorage.setItem(CUMULATIVE_KEY, String(Math.min(cumulative + elapsed, 86400)));
-              await AsyncStorage.removeItem(SESSION_START_KEY);
-            }
+            await endSession();
           } catch (err) {
             console.warn('Failed to save tracking data on logout:', err.message);
           }
@@ -162,7 +164,15 @@ export default function ProfileScreen() {
   }
 
   return (
-    <ScrollView style={[s.container, { backgroundColor: colors.bg }]} contentContainerStyle={s.content}>
+    <ScrollView
+      style={[s.container, { backgroundColor: colors.bg }]}
+      contentContainerStyle={[
+        s.content,
+        // Same treatment as the other tabs: clear the status bar above and the
+        // tab bar plus gesture pill below, rather than guessing at 56px.
+        { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 40 },
+      ]}
+    >
       {/* Avatar / Initial */}
       <View style={[s.avatarSection, { backgroundColor: colors.bgCard }]}>
         <View style={[s.avatar, { backgroundColor: colors.bgPrimary }]}>
@@ -363,10 +373,9 @@ export default function ProfileScreen() {
 
 const s = StyleSheet.create({
   container: { flex: 1 },
-  content: { paddingBottom: 40 },
+  content: {},
   avatarSection: {
     alignItems: 'center',
-    paddingTop: 56,
     paddingBottom: 24,
     marginBottom: 16,
     borderBottomLeftRadius: 24,

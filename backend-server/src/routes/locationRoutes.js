@@ -18,6 +18,7 @@ router.patch('/tracking', authenticateEmployee, validators.setTracking, location
 // GET /api/locations/recent — get recent pings for merchant dashboard log
 router.get('/recent', authenticateMerchant, locationController.getRecentPings);
 router.get('/summary', authenticateMerchant, locationController.getPingSummary);
+router.get('/geofence-events', authenticateMerchant, locationController.getGeofenceEvents);
 
 // GET /api/locations/:employeeId — get history (merchant or employee)
 router.get('/:employeeId', authenticateBoth, validators.getLocationHistory, locationController.getHistory);

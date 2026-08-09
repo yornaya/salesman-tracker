@@ -12,7 +12,12 @@ import * as mockedApi from '../services/api';
 // The real module, bypassing the jest.mock in jest.setup.js.
 const realApi = jest.requireActual('../services/api');
 
-const API_GROUPS = ['authAPI', 'employeeAPI', 'inventoryAPI', 'clientAPI', 'locationAPI', 'orderAPI'];
+const API_GROUPS = [
+  'authAPI', 'employeeAPI', 'inventoryAPI',
+  // The catalogue is three kinds now: parts, labour and bundles of both.
+  'serviceAPI', 'bundleAPI', 'catalogAPI',
+  'clientAPI', 'locationAPI', 'orderAPI',
+];
 
 describe('jest.setup.js API mock', () => {
   test.each(API_GROUPS)('mocks every method exported by %s', (group) => {

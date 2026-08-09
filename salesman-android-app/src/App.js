@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { ActivityIndicator, LogBox, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { endSession } from './utils/trackingTime';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import AppNavigator, { navigationRef } from './navigation/AppNavigator';
 import { loadAuth, clearAuth } from './services/authService';
@@ -40,19 +42,10 @@ function AppContent() {
 
     // Set global logout callback so API interceptor can force logout on 403.
     global.logoutCallback = async () => {
-      // Save the current tracking session's elapsed time to cumulative BEFORE
-      // clearing anything, so the timer doesn't reset to 0 on re-login.
+      // Bank the running session BEFORE clearing anything, so the timer
+      // doesn't reset to 0 on re-login.
       try {
-        const sessionStartStr = await AsyncStorage.getItem('tracking_session_start');
-        if (sessionStartStr) {
-          const sessionStart = parseInt(sessionStartStr, 10);
-          const elapsed = Math.floor((Date.now() - sessionStart) / 1000);
-          const cumulativeStr = await AsyncStorage.getItem('tracking_cumulative_seconds');
-          const cumulative = parseInt(cumulativeStr, 10) || 0;
-          const newTotal = Math.min(cumulative + elapsed, 86400);
-          await AsyncStorage.setItem('tracking_cumulative_seconds', String(newTotal));
-          await AsyncStorage.removeItem('tracking_session_start');
-        }
+        await endSession();
       } catch (err) {
         console.warn('Failed to save tracking data on logout:', err.message);
       }
@@ -61,7 +54,16 @@ function AppContent() {
       // salesman has gone offline so their pin leaves the merchant's map, and
       // that call needs the token — clearing auth first made it a 401, which
       // the interceptor would then bounce back into this same callback.
-      await stopBackgroundTracking();
+      //
+      // Guarded regardless: signing out must always finish. When this threw
+      // (Expo Go rejects stopLocationUpdatesAsync for a task it never
+      // registered) clearAuth never ran, so the app stayed signed in against a
+      // dead session and retried until the rate limiter cut it off.
+      try {
+        await stopBackgroundTracking();
+      } catch (err) {
+        console.warn('Could not stop tracking during logout:', err.message);
+      }
       await clearAuth();
 
       if (navigationRef.current) {
@@ -96,8 +98,12 @@ function AppContent() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <AppContent />
-    </ThemeProvider>
+    // Outermost: useSafeAreaInsets() reads from this, and without it every
+    // inset in the app silently reports zero.
+    <SafeAreaProvider>
+      <ThemeProvider>
+        <AppContent />
+      </ThemeProvider>
+    </SafeAreaProvider>
   );
 }

@@ -66,6 +66,9 @@ jest.mock('mapbox-gl', () => ({
 // exported method must appear.
 jest.mock('./services/api', () => ({
   authAPI: {
+    signIn: jest.fn(),
+    signOut: jest.fn(),
+    socketTicket: jest.fn(),
     register: jest.fn(),
     login: jest.fn(),
     changePassword: jest.fn(),
@@ -86,6 +89,25 @@ jest.mock('./services/api', () => ({
     update: jest.fn(),
     remove: jest.fn(),
   },
+  serviceAPI: {
+    list: jest.fn(),
+    getById: jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
+    setStatus: jest.fn(),
+    remove: jest.fn(),
+  },
+  bundleAPI: {
+    list: jest.fn(),
+    getById: jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
+    setStatus: jest.fn(),
+    remove: jest.fn(),
+  },
+  catalogAPI: {
+    list: jest.fn(),
+  },
   clientAPI: {
     list: jest.fn(),
     getById: jest.fn(),
@@ -97,6 +119,7 @@ jest.mock('./services/api', () => ({
   locationAPI: {
     getRecentPings: jest.fn(),
     getPingSummary: jest.fn(),
+    getGeofenceEvents: jest.fn(),
   },
   orderAPI: {
     list: jest.fn(),

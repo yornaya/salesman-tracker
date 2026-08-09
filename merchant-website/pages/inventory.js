@@ -1,19 +1,31 @@
 import { useEffect, useState, useRef, useMemo } from 'react';
 import { useRouter } from 'next/router';
 import Cookies from 'js-cookie';
+import { FLAG_COOKIE } from '../lib/sessionFlag';
 import toast from 'react-hot-toast';
 import Layout from '../components/Layout';
 import Pagination from '../components/Pagination';
 import SortableTh from '../components/SortableTh';
+import ServicesTab from '../components/catalogue/ServicesTab';
+import BundlesTab from '../components/catalogue/BundlesTab';
 import { inventoryAPI } from '../services/api';
 import { formatDateTime } from '../lib/datetime';
+import groupByCategory from '../lib/groupByCategory';
+import CategoryHeaderRow from '../components/catalogue/CategoryHeaderRow';
 
 const ITEMS_PER_PAGE = 10;
 
-/** Column definitions for sorting. */
+const TABS = [
+  { key: 'products', label: 'Products', icon: '📦' },
+  { key: 'services', label: 'Services', icon: '🔧' },
+  { key: 'bundles',  label: 'Bundles',  icon: '🎁' },
+];
+
+// Category is not a column. Every row sits under a banner naming its category,
+// so printing it again in a cell says the same thing twice — and it is the
+// grouping, not something the table can be ordered by.
 const COLUMNS = [
   { key: 'product_name', label: 'Product' },
-  { key: 'category',     label: 'Category' },
   { key: 'stock',        label: 'Stock' },
   { key: 'price',        label: 'Price' },
   { key: 'last_updated', label: 'Last Updated' },
@@ -37,20 +49,21 @@ export default function InventoryPage() {
   const [search, setSearch] = useState('');
   const searchDebounce = useRef(null);
 
-  // Sort state — mirrors what the server was last asked for.
+  // Which half of the catalogue is on screen. Parts, labour and bundles are
+  // three different things to sell, but one place to manage them.
+  const [tab, setTab] = useState('products');
+
+  // Sort state — mirrors what the server was last asked for. Category is not
+  // part of it: sections are always on, and this orders rows inside them.
   const [sort, setSort] = useState({ key: 'product_name', dir: 'asc' });
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [confirmDeleteText, setConfirmDeleteText] = useState('');
 
-  useEffect(() => {
-    if (!Cookies.get('merchant_token')) {
-      router.push('/login');
-      return;
-    }
-    fetchProducts();
-  }, []);
-
+  // Declared above the effect that calls it. Below, the effect closed over a
+  // `const` in its temporal dead zone — legal only because effects run after
+  // render, and the same shape as the crash this project already had once.
+  //
   // `sortOverride` lets a click apply its new order in the same tick, rather
   // than waiting a render for setSort to land.
   const fetchProducts = async (p, searchTerm, sortOverride) => {
@@ -77,6 +90,15 @@ export default function InventoryPage() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!Cookies.get(FLAG_COOKIE)) {
+      router.push('/login');
+      return;
+    }
+    fetchProducts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const openCreate = () => {
     setEditing(null);
@@ -150,13 +172,22 @@ export default function InventoryPage() {
     }
     try {
       await inventoryAPI.remove(deleteTarget.id);
-      toast.success('Product deleted. Related order items were also removed.');
+      // Order history survives: product_id goes NULL and the line keeps its
+      // name and price snapshot (migration 005).
+      toast.success('Product deleted. Past orders keep their record of it.');
       setDeleteTarget(null);
       setConfirmDeleteText('');
       fetchProducts(1);
       setPage(1);
-    } catch {
-      toast.error('Failed to delete product');
+    } catch (err) {
+      const data = err.response?.data;
+      // A part inside a bundle cannot be removed — the bundle would quietly
+      // become a different bundle. The server names the offenders.
+      if (data?.bundles?.length) {
+        toast.error(`${data.error} (${data.bundles.join(', ')})`);
+      } else {
+        toast.error(data?.error || 'Failed to delete product');
+      }
     }
   };
 
@@ -174,30 +205,73 @@ export default function InventoryPage() {
     fetchProducts(1, undefined, next);
   };
 
-  // Rows arrive already ordered by category, so a group starts wherever the
-  // category changes. Built as a list rather than an object because numeric-
-  // looking keys ("2024") would be reordered by JS object key ordering.
-  const categoryGroups = useMemo(() => {
-    if (sort.key !== 'category') return null;
-    const groups = [];
-    for (const p of products) {
-      const category = p.category || 'Uncategorized';
-      const current = groups[groups.length - 1];
-      if (!current || current.category !== category) groups.push({ category, items: [p] });
-      else current.items.push(p);
-    }
-    return groups;
-  }, [products, sort.key]);
+  /**
+   * Products are always shown in category sections; the sort orders rows
+   * *within* a section. The server guarantees category-contiguous rows for
+   * every sort, so a section starts wherever the category changes.
+   *
+   * This deliberately does not depend on sort.key. It used to, and that was a
+   * bug: clicking a column set sort.key immediately while `products` still
+   * held the previous response, so for one render it grouped rows that were
+   * not category-ordered. The fragments produced repeated category names,
+   * which as React keys are duplicates — and duplicate keys leave the table
+   * visibly corrupted rather than merely wrong for a frame.
+   *
+   * Built as a list rather than an object because numeric-looking keys
+   * ("2024") would be reordered by JS object key ordering.
+   */
+  const categoryGroups = useMemo(() => groupByCategory(products), [products]);
 
   return (
     <Layout>
-      <div className="flex justify-between items-center" style={{ marginBottom: '1.5rem' }}>
-        <div>
-          <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>Inventory</h1>
-          <p className="text-gray-500" style={{ fontSize: '0.875rem' }}>
-            Manage your product catalog
-          </p>
-        </div>
+      <div style={{ marginBottom: '1rem' }}>
+        <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>Catalogue</h1>
+        <p className="text-gray-500" style={{ fontSize: '0.875rem' }}>
+          Everything you sell: parts, labour, and bundles of both
+        </p>
+      </div>
+
+      {/* Tabs */}
+      <div
+        role="tablist"
+        style={{
+          display: 'flex', gap: '0.25rem', marginBottom: '1.25rem',
+          borderBottom: '1px solid var(--gray-200)',
+        }}
+      >
+        {TABS.map((t) => (
+          <button
+            key={t.key}
+            role="tab"
+            aria-selected={tab === t.key}
+            onClick={() => setTab(t.key)}
+            style={{
+              background: 'none',
+              border: 'none',
+              borderBottom: `2px solid ${tab === t.key ? 'var(--primary)' : 'transparent'}`,
+              color: tab === t.key ? 'var(--primary)' : 'var(--gray-500)',
+              fontWeight: tab === t.key ? 600 : 500,
+              padding: '0.6rem 1rem',
+              marginBottom: -1,
+              cursor: 'pointer',
+              font: 'inherit',
+              transition: 'color 0.15s, border-color 0.15s',
+            }}
+          >
+            {t.icon} {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'services' && <ServicesTab />}
+      {tab === 'bundles' && <BundlesTab />}
+
+      {tab === 'products' && (
+      <>
+      <div className="flex justify-between items-center" style={{ marginBottom: '1rem' }}>
+        <p className="text-gray-500" style={{ fontSize: '0.875rem' }}>
+          Parts you hold in stock.
+        </p>
         <button className="btn btn-primary" onClick={openCreate}>
           + Add Product
         </button>
@@ -261,38 +335,37 @@ export default function InventoryPage() {
               <table>
                 <thead>
                   <tr>
-                    {COLUMNS.map((col) => (
-                      <SortableTh
-                        key={col.key}
-                        label={col.label}
-                        sortKey={col.key}
-                        activeKey={sort.key}
-                        dir={sort.dir}
-                        onSort={handleSort}
-                      />
-                    ))}
+                    {COLUMNS.map((col) =>
+                      col.sortable === false ? (
+                        <th key={col.key}>{col.label}</th>
+                      ) : (
+                        <SortableTh
+                          key={col.key}
+                          label={col.label}
+                          sortKey={col.key}
+                          activeKey={sort.key}
+                          dir={sort.dir}
+                          onSort={handleSort}
+                        />
+                      )
+                    )}
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {categoryGroups
-                    ? categoryGroups.map((group) => (
-                        <CategoryGroup
-                          key={group.category}
-                          category={group.category}
-                          items={group.items}
-                          onEdit={openEdit}
-                          onDelete={requestDelete}
-                        />
-                      ))
-                    : products.map((p) => (
-                        <ProductRow
-                          key={p.product_id}
-                          p={p}
-                          onEdit={openEdit}
-                          onDelete={requestDelete}
-                        />
-                      ))}
+                  {categoryGroups.map((group, i) => (
+                    <CategoryGroup
+                      // Index included: a category name on its own is not
+                      // unique if the server ever returns a fragmented order,
+                      // and duplicate keys corrupt the table rather than just
+                      // mis-ordering it.
+                      key={`${group.category}-${i}`}
+                      category={group.category}
+                      items={group.items}
+                      onEdit={openEdit}
+                      onDelete={requestDelete}
+                    />
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -310,6 +383,9 @@ export default function InventoryPage() {
       </div>
 
       {/* Create/Edit Modal */}
+      </>
+      )}
+
       {showModal && (
         <div className="modal-overlay" onClick={() => setShowModal(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -418,7 +494,6 @@ function ProductRow({ p, onEdit, onDelete }) {
   return (
     <tr key={p.product_id}>
       <td style={{ fontWeight: 500 }}>{p.product_name}</td>
-      <td>{p.category || '—'}</td>
       <td>
         <span
           className={`badge ${p.quantity_available > 10 ? 'badge-success' : p.quantity_available > 0 ? 'badge-warning' : 'badge-danger'}`}
@@ -447,23 +522,12 @@ function ProductRow({ p, onEdit, onDelete }) {
 function CategoryGroup({ category, items, onEdit, onDelete }) {
   return (
     <>
-      <tr className="category-header-row">
-        <td colSpan={6} className="category-header-cell" style={{
-          background: 'var(--gray-100)',
-          fontWeight: 700,
-          fontSize: '0.9rem',
-          padding: '0.6rem 1rem',
-          color: 'var(--gray-600)',
-          textTransform: 'uppercase',
-          letterSpacing: '0.04em',
-          borderBottom: '2px solid var(--gray-200)',
-        }}>
-          {category}
-          <span style={{ fontWeight: 400, fontSize: '0.75rem', color: 'var(--gray-400)', marginLeft: 8 }}>
-            {items.length} product{items.length !== 1 ? 's' : ''}
-          </span>
-        </td>
-      </tr>
+      <CategoryHeaderRow
+        category={category}
+        count={items.length}
+        noun="product"
+        colSpan={5}
+      />
       {items.map((p) => (
         <ProductRow key={p.product_id} p={p} onEdit={onEdit} onDelete={onDelete} />
       ))}

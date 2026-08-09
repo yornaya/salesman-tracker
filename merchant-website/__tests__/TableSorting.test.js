@@ -54,10 +54,12 @@ beforeEach(() => {
 //  INVENTORY
 // =========================================================================
 describe('Inventory sorting', () => {
-  test('asks for products by name ascending on first load', async () => {
+  test('asks for products by name on first load', async () => {
     render(<InventoryPage />);
     await waitFor(() => expect(inventoryAPI.list).toHaveBeenCalled());
 
+    // Category is not part of the sort state: sections are always on, and the
+    // server keeps them contiguous. This orders rows *inside* each section.
     expect(lastParams(inventoryAPI)).toMatchObject({ sortBy: 'product_name', sortDir: 'asc' });
   });
 
@@ -115,17 +117,46 @@ describe('Inventory sorting', () => {
       el.firstChild.textContent.trim()
     );
 
-  test('groups rows under a category heading when sorted by category', async () => {
+  test('keeps category sections under every sort', async () => {
     const { container } = render(<InventoryPage />);
-    await waitFor(() => expect(inventoryAPI.list).toHaveBeenCalled());
-    expect(headings(container)).toEqual([]);
-
-    clickHeader('Category');
 
     await waitFor(() => expect(headings(container)).toEqual(['Hardware', 'Metals']));
-    // Headings belong to category mode only.
-    clickHeader('Product');
-    await waitFor(() => expect(headings(container)).toEqual([]));
+
+    // Sorting by something else orders rows within each section; the sections
+    // themselves never go away.
+    clickHeader('Price');
+    await waitFor(() => expect(lastParams(inventoryAPI).sortBy).toBe('price'));
+    expect(headings(container)).toEqual(['Hardware', 'Metals']);
+
+    clickHeader('Stock');
+    await waitFor(() => expect(lastParams(inventoryAPI).sortBy).toBe('stock'));
+    expect(headings(container)).toEqual(['Hardware', 'Metals']);
+  });
+
+  // Regression: grouping used to key off sort.key, which changes the instant a
+  // header is clicked while `products` still holds the previous response. That
+  // rendered fragmented sections whose repeated category names collided as
+  // React keys, corrupting the table.
+  test('never renders the same category twice', async () => {
+    inventoryAPI.list.mockResolvedValue({
+      data: {
+        products: [
+          { ...PRODUCTS[0], product_id: 'a', category: 'CPU' },
+          { ...PRODUCTS[0], product_id: 'b', category: 'GPU' },
+          { ...PRODUCTS[0], product_id: 'c', category: 'CPU' },
+        ],
+        total: 3,
+      },
+    });
+    const { container } = render(<InventoryPage />);
+    await waitFor(() => expect(inventoryAPI.list).toHaveBeenCalled());
+
+    clickHeader('Price');
+    await waitFor(() => expect(lastParams(inventoryAPI).sortBy).toBe('price'));
+
+    // Every row is still rendered exactly once, whatever order arrived.
+    const rows = container.querySelectorAll('tbody tr:not(.category-header-row)');
+    expect(rows).toHaveLength(3);
   });
 
   test('a product with no category is grouped as Uncategorized', async () => {
@@ -133,9 +164,7 @@ describe('Inventory sorting', () => {
       data: { products: [{ ...PRODUCTS[0], category: null }], total: 1 },
     });
     const { container } = render(<InventoryPage />);
-    await waitFor(() => expect(inventoryAPI.list).toHaveBeenCalled());
 
-    clickHeader('Category');
     await waitFor(() => expect(headings(container)).toEqual(['Uncategorized']));
   });
 
@@ -153,10 +182,37 @@ describe('Inventory sorting', () => {
       },
     });
     const { container } = render(<InventoryPage />);
+
+    await waitFor(() => expect(headings(container)).toEqual(['2024', 'Alloys', '1990']));
+  });
+
+  test('Category is not a column at all', async () => {
+    render(<InventoryPage />);
     await waitFor(() => expect(inventoryAPI.list).toHaveBeenCalled());
 
-    clickHeader('Category');
-    await waitFor(() => expect(headings(container)).toEqual(['2024', 'Alloys', '1990']));
+    // The banner above each section already names it; a column repeating it
+    // says the same thing twice, and there is no ordering of the table that
+    // clicking it could express.
+    expect(screen.queryByRole('columnheader', { name: /Category/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Category/i })).not.toBeInTheDocument();
+  });
+
+  test('headers, cells and the section banner all line up', async () => {
+    const { container } = render(<InventoryPage />);
+    await waitFor(() =>
+      expect(container.querySelectorAll('.category-header-cell').length).toBeGreaterThan(0)
+    );
+
+    const headers = container.querySelectorAll('thead th').length;
+    const cells = container
+      .querySelector('tbody tr:not(.category-header-row)')
+      .querySelectorAll('td').length;
+    const colSpan = Number(
+      container.querySelector('.category-header-cell').getAttribute('colspan')
+    );
+
+    expect(cells).toBe(headers);
+    expect(colSpan).toBe(headers);
   });
 
   test('shows the time alongside the date on a 24-hour clock', async () => {

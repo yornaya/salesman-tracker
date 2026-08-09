@@ -1,63 +1,111 @@
 # Testing Guide
 
-Complete guide to testing all three components of the B2B Salesman Tracking & Inventory Management System.
+Complete guide to testing all three components of the B2B Salesman Tracking &
+Inventory Management System.
+
+**674 automated tests:** 374 backend, 154 merchant website, 146 Android app.
 
 ---
 
 ## 1. Backend Tests (No DB Required)
 
 Every backend suite mocks `src/config/db`, so none of them need a running
-PostgreSQL. Requiring `src/app.js` no longer binds a port either — `start()` is
-guarded by `require.main === module`.
+PostgreSQL. Requiring `src/app.js` does not bind a port — `start()` is guarded
+by `require.main === module`.
 
-### Run the whole backend suite:
+`jest.setup.js` also blocks outbound network. Registration and password changes
+check new passwords against Have I Been Pwned; without the block every run
+would make real requests to a third party, which is slow, dependent on someone
+else's uptime, and tells them the suite ran.
+
+### Run the whole backend suite
 
 ```bash
 cd backend-server
-npm test          # jest --coverage
+npm test              # jest --coverage — 374 tests
+npx jest --verbose    # no coverage report
 ```
 
-```bash
-npx jest --verbose   # all three suites, no coverage report
-```
-
-### What's tested:
+### What's tested
 
 | Test File | Tests |
 |---|---|
-| `tests/auth.test.js` | JWT generation and verification (including expiry vs. tampering), password hashing, employee-code format and alphabet |
+| `tests/auth.test.js` | JWT generation and verification (expiry vs. tampering), password hashing, employee-code format and alphabet |
 | `tests/api.integration.test.js` | The full HTTP layer: routing, auth middleware, validation, error shapes, Socket.io emits, **stock reconciliation on cancel / edit / delete**, and the status-transition whitelist |
-| `tests/authz.cross-tenant.test.js` | Merchant A cannot read or write merchant B's data — and, crucially, asserts the generated SQL actually carries the `merchant_id` predicate |
-
-### Expected output:
-
-```
- PASS  tests/auth.test.js
- PASS  tests/api.integration.test.js
- PASS  tests/authz.cross-tenant.test.js
-```
+| `tests/authz.cross-tenant.test.js` | Merchant A cannot read or write merchant B's data — and asserts the generated SQL actually carries the `merchant_id` predicate |
+| `tests/envConfig.test.js` | Production refuses to start with a missing, short, or example `JWT_SECRET` |
+| `tests/passwordPolicy.test.js` | The breach lookup (only five hash characters leave the process; fails open) and the per-account login backoff |
+| `tests/socketScope.test.js` | A socket token is refused on HTTP routes, and an access token is refused by the handshake |
+| `tests/signedUpload.test.js` | Image URLs are bound to their path and expire; forged and tampered signatures are rejected |
+| `tests/storage.test.js` | Driver selection, and the local driver refusing to read or delete outside the upload root |
+| `tests/inputLimits.test.js` | Order size, line quantity, bundle size, literal search terms, 413 and 400 on bad bodies |
+| `tests/rateLimitKey.test.js` | The general limiter buckets by verified identity; a forged token falls back to address |
+| `tests/listSorting.test.js`, `tests/sorting.test.js` | Whitelisted `ORDER BY` construction and category grouping |
+| `tests/orderRemarks.test.js` | Optional remarks, stored as NULL when blank |
+| `tests/pingLog.test.js` | Location reporting and the tracking-state flag |
+| `tests/phoneNumber.test.js`, `tests/countryListParity.test.js` | E.164 composition, and the three country lists staying identical |
 
 ### A note on coverage
 
 `npm test` produces a coverage report, but read it with care: the DB layer is
-mocked throughout, so high line coverage here does **not** mean the SQL is
-correct against a real database. The cross-tenant suite compensates by asserting
-on the generated SQL directly; everything else is best confirmed by running the
-stack (section 2).
+mocked throughout, so high line coverage does **not** mean the SQL is correct
+against a real database.
+
+This is not hypothetical. A `CASE` expression that reused one bind parameter
+two ways passed the entire mocked suite and failed instantly against Postgres
+with *"inconsistent types deduced for parameter $1"* — a mock does not
+type-check SQL. The cross-tenant suite compensates by asserting on generated
+SQL directly; everything else is best confirmed by running the stack
+(section 2).
 
 ---
 
-## 1b. Android App Tests
+## 1b. Merchant Website Tests
+
+```bash
+cd merchant-website
+npm test        # 154 tests
+npm run lint    # eslint . — `next lint` was removed in Next 16
+```
+
+| Test File | Tests |
+|---|---|
+| `Login.test.js` | Sign-in and registration go through the site's own route, and the page never writes a token cookie itself |
+| `Layout.test.js` | Logout goes through the server — page JavaScript cannot delete an HttpOnly cookie — and still leaves the dashboard if that call fails |
+| `CatalogueSections.test.js` | Products, services and bundles stay grouped under their category under every sort |
+| `TableSorting.test.js` | Sorting is requested from the server, not applied to one page of rows |
+| `MapView` / `MapMarkers` / `MapHighlight` | Marker rendering, popups built with `textContent`, and highlight-on-click |
+| `GeofenceBanner.test.js` | The standing out-of-area banner |
+| `LocationLogOverlay.test.js` | Per-salesman ping log, deduplicated against live events |
+| `PhoneInput.test.js` | Dial code from the merchant's country |
+| `LocationPickerSearch.test.js` | The map search box does not submit the surrounding form |
+| `apiMock.test.js` | The shared API mock covers every exported method — a missing one is `undefined` at call time and hides failures |
+
+---
+
+## 1c. Android App Tests
 
 ```bash
 cd salesman-android-app
-npm test
+npm test        # 146 tests
 ```
 
-Covers the offline location queue: what gets queued (network failures only,
-never a 401/403), that the queue drains fully in 200-entry batches, that a
-failed batch leaves the remainder intact, and that the 500-entry cap evicts
-oldest-first.
+| Test File | Tests |
+|---|---|
+| `trackingTime.test.js` | On-duty time across day boundaries: a session crossing midnight is split, the evening credited to the day it happened on, and totals left by the old capped timer are discarded once |
+| `authStorage.test.js` | The token lives in SecureStore, migrates out of AsyncStorage on first read, is cleared from both on logout, and reaches the request interceptor |
+| `releaseTransport.test.js` | A release build refuses a non-HTTPS API URL, and `app.config.js` blocks Android cleartext for https builds while leaving development alone |
+| `backgroundLocationTracker.test.js` | The offline queue: network failures only (never a 401/403), draining in 200-entry batches, partial-failure recovery, and the 500-entry cap evicting oldest-first |
+| `GeofenceWarnings.test.js` | The pinned notification and centre-screen warning when outside the working area |
+| `LogoutLoop.test.js` | A failed logout cannot loop into a request storm |
+| `InventoryCatalogue.test.js`, `OrderScreenCatalogue.test.js` | Products, services and bundles grouped by category |
+| `OrderScreenClientDetails.test.js`, `OrderScreenRemarks.test.js` | Client picker and optional remarks |
+| `ScreensRender.test.js` | Every screen mounts and runs its focus effect |
+| `countries.test.js` | Country list parity with the other two projects |
+
+`jest.setup.js` installs a working in-memory SecureStore. The mock shipped with
+jest-expo accepts writes and returns `undefined` on read, so without this the
+suite would pass while exercising only the AsyncStorage fallback.
 
 ---
 
@@ -410,6 +458,31 @@ npx jest --watch
 
 ```bash
 npx jest tests/auth.test.js
+```
+
+### Run everything, all three projects:
+
+```bash
+(cd backend-server     && npx jest --coverage=false)   && (cd merchant-website     && npx jest --coverage=false)   && (cd salesman-android-app && npx jest --coverage=false)
+```
+
+### Confirming a test would actually fail
+
+A test that passes against the bug it was written for is worse than no test.
+This suite has had one: an early render check asserted the tree was non-empty,
+which the loading spinner satisfied, so it passed against the very fault it
+was meant to catch.
+
+The habit that catches this is to break the code on purpose and confirm the
+test goes red:
+
+```bash
+# Example: does the release-transport guard really block a plain-HTTP URL?
+cd salesman-android-app
+# temporarily weaken the check in src/services/api.js, then:
+npx jest __tests__/releaseTransport.test.js   # must FAIL
+# restore, then:
+npx jest __tests__/releaseTransport.test.js   # must PASS
 ```
 
 ---

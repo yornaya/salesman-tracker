@@ -37,6 +37,8 @@ services:
       # Mount the source code + migrations so nodemon picks up changes
       - ./backend-server/src:/app/src
       - ./backend-server/migrations:/app/migrations
+      # Operator scripts, runnable with `docker compose exec backend ...`
+      - ./backend-server/scripts:/app/scripts
       # Keep node_modules isolated from the host (prevents host modules leaking in)
       - /app/node_modules
       # Storefront photos live on a named volume so they survive container

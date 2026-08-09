@@ -1,4 +1,18 @@
-# Salesman Tracker — Full Project Audit
+# Salesman Tracker — Security & Quality Audits
+
+This file holds two audits. Both are kept as written: the first is a
+point-in-time record whose findings were addressed in the sessions that
+followed, and the second was run against the finished system.
+
+- [Audit 1 — 2026-07-26](#audit-1--2026-07-26) — the initial review
+- [Audit 2 — 2026-08-09](#audit-2--2026-08-09) — run against a live stack
+
+---
+
+# Audit 1 — 2026-07-26
+
+> **Status:** historical. Everything in this section has been addressed. Kept
+> for the reasoning, not as a description of the code today.
 
 Audit date: 2026-07-26. Scope: `backend-server/`, `merchant-website/`, `salesman-android-app/`, Docker configs, `docs/`.
 Every finding below cites the file and line so it can be verified directly.
@@ -268,3 +282,187 @@ return () => { socket.off('location:update', callback); };      // different ref
 5. **#5, #35, #40** — make the test suite honest: fix the failing assertion, add one real Postgres-backed integration suite, stop binding ports on import.
 6. **#19, #20, #21, #24, #26** — client-side correctness.
 7. Dead-code sweep (table above) and doc corrections — mechanical, low risk, ~400 lines removed.
+
+---
+
+# Audit 2 — 2026-08-09
+
+The July audit above is kept as a point-in-time record; its findings were
+addressed over the sessions that followed. This second audit was run against
+the working system rather than by reading it — probes were fired at a live
+stack backed by real PostgreSQL, and every finding below was reproduced before
+being fixed.
+
+Everything here has since been fixed unless the entry says otherwise.
+
+## What was actually broken
+
+### 1. Order quantities were unbounded
+`POST /api/orders` accepted a single line of `2147483647` units — one order
+worth roughly ₹107 billion — and stored it. Past `INT` range the value
+overflowed the column and surfaced as a **500** rather than a refusal.
+
+**Fixed:** quantity capped at 100,000 per line.
+
+### 2. Order size was unbounded
+2,000 lines were accepted in 1.25 s. Every line is a round trip inside one open
+write transaction, so any signed-in salesman could hold one open indefinitely.
+
+**Fixed:** 200 lines per order, 100 components per bundle.
+
+### 3. Search terms were LIKE patterns, not text
+Searching the catalogue for `%` matched every row; `SLM_1234` silently matched
+`SLM-1234`. The terms were bound parameters — this was never injection — but
+the wildcard language leaked through as broken search.
+
+**Fixed:** `utils/likeTerm.js` escapes `%`, `_` and backslash at all seven call
+sites.
+
+### 4. The production `JWT_SECRET` check was dead code
+`JWT_SECRET` carries a development fallback, so `env.JWT_SECRET` was never
+falsy and `if (!env[key])` could not fire. Booting with `NODE_ENV=production`
+and no secret started cleanly, signing every token with a value published in
+this repository.
+
+**Fixed:** checked against `process.env`, rejecting the shipped example values
+and anything under 32 characters.
+
+### 5. Rate limiting keyed on IP alone
+With the app pinging every 30 seconds, a shop where several salesmen share one
+Wi-Fi — or any carrier NAT — pooled all of it into a single 200-request bucket,
+and one salesman locked out the rest.
+
+**Fixed:** buckets by verified account identity, ceiling raised to 600. A
+forged token falls back to the address, so it cannot buy a larger budget.
+
+### 6. Body-parser failures returned 500
+Oversized and malformed bodies were reported as internal errors, burying real
+crashes under self-inflicted log noise.
+
+**Fixed:** `413` and `400`. The JSON limit dropped from 10 MB to 256 KB.
+
+### 7. The merchant site sent no security headers
+**Fixed:** CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`,
+`Permissions-Policy`, HSTS, and the version banner removed.
+
+### 8. The merchant token was readable by page JavaScript
+Set with `js-cookie`, so any XSS on the dashboard was a complete account
+takeover for seven days, usable from anywhere.
+
+**Fixed:** the token moved to an HttpOnly, `SameSite=Strict` cookie set by the
+site's own server, with a same-origin proxy attaching the header. Sockets get a
+separate 60-second scoped token, since a handshake needs its credential in
+JavaScript.
+
+### 9. Suspension did not end sessions
+Suspending a salesman blocked their next request, but reactivating them later
+silently revived every token issued before the suspension — including one on a
+phone that prompted it.
+
+**Fixed:** suspending bumps `token_version`; reactivating does not.
+
+### 10. Merchants had no password recovery
+A salesman who forgets their password gets a reset from their merchant. A
+merchant who forgets theirs was locked out permanently, with no tier above
+them.
+
+**Fixed:** `scripts/reset-merchant-password.js`. Deliberately a script rather
+than an emailed link — a link flow means a mail provider, a token table and an
+unauthenticated endpoint that hands out account access if any part is wrong.
+
+### 11. Weak password floor, no per-account lockout
+Eight characters, no breach check, and only an IP-keyed limiter — so attempts
+spread across addresses could grind one known account.
+
+**Fixed:** 12 characters, Have I Been Pwned via k-anonymity, and a per-account
+backoff that expires on its own rather than a hard lock.
+
+### 12. Image URLs were permanent capabilities
+Protected only by an unguessable filename, so a leaked link worked forever with
+no way to withdraw it.
+
+**Fixed:** HMAC-signed URLs bound to their path, expiring after 24 hours.
+
+### 13. The app's token sat in AsyncStorage
+Plaintext SQLite in the app's data directory.
+
+**Fixed:** `expo-secure-store`, backed by the Android Keystore, with migration
+so upgrading does not sign everyone out.
+
+### 14. No audit trail
+`order_status_log` and `geofence_events` covered orders and movement; deleting
+a product, archiving a client or resetting a password left no trace.
+
+**Fixed:** `audit_log`, written in the same transaction as the action.
+
+### 15. Release builds could ship cleartext
+`EXPO_PUBLIC_API_URL` defaults to plain HTTP for the emulator. A release built
+without it would fall back silently and send bearer tokens in the clear.
+
+**Fixed:** the app refuses to start, and Android's `usesCleartextTraffic` is
+off for https builds.
+
+### 16. Local-only file storage
+One backend replica was fine; two would each hold a different subset of photos.
+
+**Fixed:** a driver interface with `local` and `s3` implementations, verified
+against a real MinIO server.
+
+### 17. Secret scanning could not fail the build
+gitleaks ran with `continue-on-error`, and both Trivy steps carried
+`exit-code: 0`. The one control that would catch a committed credential was
+decorative.
+
+**Fixed:** gitleaks blocks, with full history fetched. Trivy and `npm audit`
+stay advisory on purpose — a HIGH there is usually unreachable upstream, and
+blocking on it trains people to ignore a red build.
+
+### 18. `Employee.findById` was unscoped in the delete path
+Found while wiring the audit trail. The 404 was correct, but by luck of
+ordering rather than by scoping.
+
+**Fixed:** the controller checks the row it gets back, and the cross-tenant
+test now asserts the `DELETE` was never issued.
+
+### 19. The on-duty timer pinned itself to 24:00:00
+Reported from the field. A session left running overnight reset the day's
+counter but not its anchor, so elapsed time was measured from whenever the
+shift began. Past a day it overflowed and the 24-hour cap was what got
+displayed; pressing Stop wrote the capped figure into the weekly log.
+
+**Fixed:** `utils/trackingTime.js` splits a session at midnight and credits the
+earlier part to the day it happened on. A one-time pass discards totals already
+stored at the cap, since fixing the arithmetic did nothing about values already
+written.
+
+## Verified clean
+
+Tenant isolation (14 cross-tenant probes), stock races (8 concurrent orders for
+1 unit → exactly one 201), no user-derived SQL interpolation, upload handling
+(magic-byte checks, server-generated names, traversal guard), Socket.io
+handshake auth and room ownership, CSPRNG for codes and passwords, no secrets
+in git history, no `dangerouslySetInnerHTML`.
+
+## Still open
+
+| Issue | Why it is still open |
+|---|---|
+| **10 advisories in the Android app** | All from `image-size`, pulled in by Metro. Its newest published version is still inside the vulnerable range, and Metro 0.87.0 — newer than Expo SDK 57 ships — still declares it, so an SDK upgrade would not clear them either. Build tooling; never in the APK. |
+| **7 `set-state-in-effect` lint warnings** | Every list page fetching its first page on mount. The state updates already happen after an `await`; clearing the rule means adopting a data-fetching library, which is a larger decision than a lint fix. Documented in `eslint.config.mjs`. |
+| **Repository is public** | A deliberate choice. No secrets are in the history and gitleaks now blocks the build, but it removes the margin for a mistake. |
+
+The two React Compiler rules that caught real hazards — ref writes during
+render, and effects closing over a `const` in its temporal dead zone — were
+fixed and are set to **error**, so they cannot come back.
+
+## Notes on method
+
+Two things in this audit are worth carrying forward.
+
+**Mocked tests cannot see SQL errors.** A `CASE` expression reusing one bind
+parameter two ways passed all 374 backend tests and failed instantly against
+Postgres. Anything touching real queries needs a live probe.
+
+**Confirm a fix cures the reported symptom, not a nearby one.** The timer fix
+looked complete and did not help, because the bad value was already stored on
+the device. Reproducing the exact reported state first is what caught it.

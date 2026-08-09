@@ -1,5 +1,6 @@
 const { queryWithClient } = require('../config/db');
 const { queryPaginated } = require('../utils/pagination');
+const { likeTerm } = require('../utils/likeTerm');
 
 const COLUMNS = `
   client_id, merchant_id, business_name, phone_number,
@@ -75,7 +76,7 @@ const Client = {
 
     if (search && search.trim()) {
       conditions.push(`(business_name ILIKE $2 OR phone_number ILIKE $2 OR address ILIKE $2)`);
-      params.push(`%${search.trim()}%`);
+      params.push(likeTerm(search));
     }
 
     return queryPaginated({

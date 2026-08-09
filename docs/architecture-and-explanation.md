@@ -74,7 +74,7 @@ Imagine you own a **wholesale distribution business**. You have **5 salesmen** w
 └──────────────────────┘
 ```
 
-**Real-time magic:** When a salesman presses "Start" on their Android app, their phone sends location pings to the backend every 5 minutes. The backend instantly pushes those coordinates to the merchant's website via Socket.io — so the merchant sees the salesman moving on the map **in real time**, without having to refresh the page.
+**Real-time magic:** When a salesman presses "Start" on their Android app, their phone sends location pings to the backend every 30 seconds. The backend instantly pushes those coordinates to the merchant's website via Socket.io — so the merchant sees the salesman moving on the map **in real time**, without having to refresh the page.
 
 ---
 
@@ -234,7 +234,7 @@ salesman-tracker-project/
 │   │       ├── hashPassword.js          # Hashes passwords using bcrypt
 │   │       └── jwtHelper.js            # Creates and verifies JWT tokens
 │   ├── tests/
-│   │   ├── api.integration.test.js  # 79+ integration tests (all endpoints)
+│   │   ├── api.integration.test.js  # Full HTTP layer, all endpoints
 │   │   ├── auth.test.js             # Unit tests for auth
 │   │   └── employeeCode.test.js     # Unit tests for code generation
 │   ├── .env.example                 # Template for environment variables
@@ -648,7 +648,7 @@ Salesman opens app → presses "Start" button
          │
          ▼
 App registers background location task
-Starts collecting GPS every 5 minutes
+Starts collecting GPS every 30 seconds
          │
          ▼
 [Every 5 min] App sends POST /api/locations
@@ -744,58 +744,255 @@ Socket.io event → website increments activeSalesmen count
 
 ## 🔐 Authentication & Security
 
-### How Login Works
+### Two clients, two ways of holding a credential
+
+The API always authenticates the same way — a bearer token in the
+`Authorization` header. What differs is who puts it there, and that difference
+is deliberate.
+
+```
+ANDROID APP                          MERCHANT WEBSITE
+───────────                          ────────────────
+token in expo-secure-store           token in an HttpOnly cookie
+(Android Keystore)                   set by the Next server
+
+app adds the header itself           page JS cannot read the token at all
+                                     │
+                                     ▼
+                                 browser calls /api/backend/*
+                                 (same origin, cookie sent automatically)
+                                     │
+                                     ▼
+                                 Next server adds the header
+                                     │
+        ─────────────────────────────┴─────────────
+                          ▼
+                    Express API
+```
+
+**Why the website is different.** It used to store the token with `js-cookie`,
+which meant page JavaScript could read it back — so any XSS on the dashboard
+was not a nuisance but a complete account takeover, good for seven days from
+anywhere. With the token in an HttpOnly cookie, an XSS can still act as the
+merchant *while the page is open*, but it cannot lift a credential and use it
+later, unattended, from somewhere else. That is the difference worth having.
+
+This only works because the browser talks to the site's own origin. A cookie
+for `localhost:3000` is not sent to `localhost:5000`, and making it cross-site
+would require `SameSite=None`, which is weaker than what it replaces.
+
+Two cookies are set. `merchant_session` is HttpOnly and carries the token.
+`merchant_signed_in` is deliberately readable, carries one bit — "someone is
+signed in" — and lets pages decide whether to render or redirect. Forging it
+gets a dashboard that 401s on its first request.
+
+### How login works
 
 ```
                         ┌──────────────────┐
-                        │   DATABASE        │
-                        │  (hashed pass)    │
+                        │   DATABASE       │
+                        │  (bcrypt hash)   │
                         └────────┬─────────┘
                                  │
-  User enters     ───►  Backend verifies password  ───►  Returns JWT token
-  phone/email           using bcrypt.compare()            (signed with secret)
-  + password
+  Credentials  ──►  Account in backoff?  ──►  429, before bcrypt runs
                                  │
                                  ▼
-                        JWT Token contains:
-                        { userId, role (merchant/employee),
-                          merchantId, iat, exp }
+                    bcrypt.compare()  ──► fail: record the attempt, 401
+                                 │
+                                 ▼
+                    JWT signed with { id, role, tokenVersion }
 ```
 
-### Security Layers
+The throttle check runs *before* the password comparison. Nothing is learned
+from another guess while an account is in backoff, and a flood costs no bcrypt
+work.
 
-1. **Password Hashing** — Passwords are never stored in plain text; bcrypt hashes them with a salt
-2. **JWT Tokens** — After login, a signed token is returned. All subsequent requests include it in the `Authorization: Bearer <token>` header
-3. **Token Expiry** — Tokens expire after 7 days by default
-4. **Rate Limiting** — Maximum 200 API requests per 15 minutes per IP
-5. **Input Validation** — All request bodies are validated before processing (express-validator)
-6. **Helmet** — HTTP security headers prevent common attacks (XSS, clickjacking, etc.)
-7. **CORS** — In production, only approved domains can call the API
-8. **Time Restrictions** — Employees cannot log in before the merchant's configured start time
+### Token revocation
+
+Every account carries a `token_version`, stamped into its JWTs and compared
+against the row on every request. Bumping it invalidates every token issued
+before that moment.
+
+This is close to free: `authMiddleware` already loads the account row to check
+it exists and is active, so revocation is one extra integer comparison on a row
+it was fetching anyway.
+
+| Event | Bumps the version? |
+|---|---|
+| Merchant changes their password | Yes — and a replacement token comes back so they are not signed out of the tab they did it in |
+| Salesman changes their password | Yes, same treatment |
+| Merchant resets a salesman's password | Yes — the point is to sign out the phone that was lost |
+| Salesman suspended | Yes — so reactivating later does not revive tokens from before |
+| Salesman reactivated | No — nothing to invalidate, and it would sign out someone just restored |
+
+A revoked token gets `401` with `code: "TOKEN_REVOKED"`, deliberately the same
+shape as expiry: from the client's side it is the same event.
+
+### Socket tokens
+
+A Socket.io handshake needs its credential in JavaScript, which is exactly what
+the HttpOnly cookie prevents. So the page asks `POST /api/auth/socket-token`
+for a substitute: valid for 60 seconds, carrying `scope: "socket"`.
+
+Both halves are enforced, because either one missing makes the other
+pointless — `authMiddleware` refuses a scoped token on any HTTP route
+(`TOKEN_WRONG_SCOPE`), and the handshake refuses anything *without* the scope,
+so an ordinary access token cannot open a socket either.
+
+### Password policy
+
+Twelve characters minimum, and new passwords are checked against Have I Been
+Pwned's corpus using their k-anonymity range API: the password is SHA-1'd
+locally, only the first five hex characters are sent, and the response is
+padded, so the service cannot tell which of ~800 returned hashes was asked
+about.
+
+There is deliberately **no complexity rule**. NIST 800-63B dropped mandatory
+symbols and mixed case years ago because they push people toward predictable
+substitutions for almost no gain. The breach check is what replaced them, and
+it catches what a rule cannot — "correct horse battery staple" is rejected at
+391 appearances.
+
+The check fails open. Refusing password changes during someone else's outage is
+the worse failure, since a change is often the response to an incident.
+
+### Login throttling
+
+Per-account, on top of per-identity rate limiting. Five attempts are free, then
+the wait doubles from 30 seconds to a 15-minute ceiling and expires on its own.
+
+Deliberately a *soft* backoff rather than a lock. This system has no support
+desk, so "locked until an administrator intervenes" would hand anyone who knows
+a merchant's email address a way to shut their business out permanently. The
+correct password is refused during the wait too — otherwise whoever is guessing
+simply walks through it.
+
+### Rate limiting
+
+The general limiter buckets a signed-in caller by **verified identity**, not by
+address. With the app pinging every 30 seconds, a shop where several salesmen
+share one Wi-Fi — or any carrier NAT — pooled all of that into a single bucket
+and let one salesman lock out the rest.
+
+The token is verified rather than merely decoded: an unverified id would be
+attacker-chosen, so a fresh one per request would sidestep the limit entirely.
+An invalid or expired token falls back to the address, so this can never buy a
+*larger* budget than an anonymous caller has.
+
+Login stays address-keyed, where credential guessing belongs.
+
+### Storefront images
+
+Photos are served through the API, never straight from disk or a bucket, so one
+gate governs them. Each URL carries an HMAC over its path plus an expiry, and
+the signature is checked before a single byte is read.
+
+An unguessable filename alone made every URL permanent: one leaked link — a
+forwarded mail, a synced browser history — worked forever, for anyone, with no
+way to withdraw it. A signed URL is a lease instead. The signature binds the
+path, so one valid link is not a key to every upload.
+
+Responses carry `nosniff`, `X-Robots-Tag: noindex`, `Referrer-Policy:
+no-referrer` and `Cache-Control: private`.
+
+### Browser hardening
+
+The merchant site sends a Content Security Policy, `X-Frame-Options: DENY`,
+`nosniff`, `Referrer-Policy`, `Permissions-Policy` and HSTS, and drops the
+framework version banner.
+
+`unsafe-inline` in `script-src` is unavoidable — the pages router inlines
+`__NEXT_DATA__` on every page, and nonces need middleware to generate per
+request. `unsafe-eval` is allowed **in development only**, where webpack
+evaluates modules as strings; the production build does without it.
+
+### Environment validation
+
+In production the backend refuses to start with a missing `JWT_SECRET`, one
+shorter than 32 characters, or one of the example values shipped in this
+repository.
+
+That check used to be dead code. `JWT_SECRET` carries a development fallback,
+so `env.JWT_SECRET` was never falsy and `if (!env[key])` could not fire — a
+production deploy that forgot to set it started anyway and signed every token
+with a value published in this repo. It now tests `process.env` directly.
+
+### Request limits
+
+| Limit | Value | Why |
+|---|---|---|
+| JSON body | 256 KB | The largest real body is a 200-line order at ~12 KB |
+| Order lines | 200 | Each line is a round trip inside one open transaction |
+| Line quantity | 100,000 | The column is an `INT`; past it Postgres overflowed into a 500 |
+| Bundle components | 100 | A bundle is a kit, not a catalogue |
+| Uploaded image | 5 MB, JPEG | Verified by magic bytes, not the declared content type |
+
+Oversized bodies return `413` and malformed JSON returns `400`, rather than
+both surfacing as an opaque `500`.
+
+### Search terms
+
+Search box contents reach the database as bound parameters, so this is not
+about injection — it is about meaning. `%` and `_` are LIKE wildcards, so
+searching a catalogue for "50%" matched every row and "SLM_1234" quietly
+matched "SLM-1234". Terms are escaped so they match literally.
+
+### Audit trail
+
+Destructive and security-relevant merchant actions — deleting a product,
+archiving a client, suspending a salesman, resetting a password — write to
+`audit_log` inside the same transaction as the action, so the log cannot claim
+something the database rolled back. Entries record actor, action, entity and
+time, and never a credential.
+
+The write never throws: losing a log line is bad, refusing to delete a product
+because the log is unavailable is worse.
+
+### Security layers, in short
+
+1. **Password hashing** — bcrypt with a per-password salt
+2. **Password policy** — 12 characters, breach-checked
+3. **JWT tokens** — signed, versioned, and revocable
+4. **Login throttling** — per-account backoff plus per-identity rate limiting
+5. **Input validation** — express-validator on every body, with explicit ceilings
+6. **Tenant scoping** — every query carries `merchant_id`; tests assert the SQL, not just the status code
+7. **Helmet + CSP** — on the API and the dashboard
+8. **CORS** — production denies all origins unless `CORS_ORIGIN` is set
+9. **Expiring image URLs** — signed, path-bound, 24 hours
+10. **Time restrictions** — enforced server-side in the merchant's timezone
+11. **Transport** — release builds of the app refuse a non-HTTPS API
+12. **Secret scanning** — gitleaks blocks CI on a hit
 
 ---
 
 ## 🧪 Testing
 
-### Backend Tests
-- **79+ integration tests** covering every API endpoint
-- Uses **supertest** to simulate HTTP requests without binding to a real port
-- Uses **Jest mocking** to mock database queries (no real database needed)
-- Runs on every push via **GitHub Actions CI**
+**674 automated tests** — 374 backend, 154 merchant website, 146 Android app.
 
-### Frontend Tests
-- Component tests for Layout, MapView, and Login page
-- Uses **React Testing Library** + **Jest**
-- Tests rendering, interactions, and navigation
+### Backend
+- Full HTTP coverage with **supertest**, without binding a port
+- The database layer is **mocked**, so no PostgreSQL is needed
+- The cross-tenant suite asserts on the **generated SQL**, not just the status code — returning `{rows: []}` from a mock and getting a 404 would look identical whether or not the query was scoped
+- Outbound network is blocked in `jest.setup.js`, so the breach check never calls a third party during a run
+
+### Merchant website
+- Component and page tests with **React Testing Library**
+- Includes the auth flow: sign-in goes through the site's own route, and the page never writes a token cookie itself
+
+### Android app
+- **jest-expo**, with a real in-memory SecureStore installed in `jest.setup.js` — the shipped mock accepts writes and returns `undefined` on read, which would let the suite pass while testing only the fallback path
+
+### What mocked tests cannot tell you
+
+A `CASE` expression reusing one bind parameter two ways passed all 374 backend
+tests and failed immediately against Postgres with *"inconsistent types deduced
+for parameter $1"*. A mock does not type-check SQL. Anything touching real
+queries is worth confirming against the running stack.
 
 ```bash
-# Run all backend tests
-cd backend-server
-npm test
-
-# Run all frontend tests
-cd merchant-website
-npm test
+cd backend-server     && npm test
+cd merchant-website   && npm test
+cd salesman-android-app && npm test
 ```
 
 ---

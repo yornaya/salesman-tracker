@@ -1,5 +1,6 @@
 const { queryWithClient } = require('../config/db');
 const { queryPaginated } = require('../utils/pagination');
+const { likeTerm } = require('../utils/likeTerm');
 
 /**
  * Allowed status transitions. `delivered` and `cancelled` are terminal — this
@@ -146,7 +147,7 @@ const Order = {
         e.name ILIKE $${idx} OR
         c.business_name ILIKE $${idx}
       )`);
-      params.push(`%${search.trim()}%`);
+      params.push(likeTerm(search));
       idx++;
     }
 
@@ -198,7 +199,7 @@ const Order = {
 
     if (search && search.trim()) {
       conditions.push(`(o.order_id::text ILIKE $${idx} OR c.business_name ILIKE $${idx})`);
-      params.push(`%${search.trim()}%`);
+      params.push(likeTerm(search));
       idx++;
     }
 

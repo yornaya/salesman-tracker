@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const authController = require('../controllers/authController');
 const { enforceTimeRestriction } = require('../middleware/timeRestrictionMiddleware');
-const { authenticateMerchant, authenticateEmployee } = require('../middleware/authMiddleware');
+const { authenticateMerchant, authenticateEmployee, authenticateBoth } = require('../middleware/authMiddleware');
 const { authLimiter } = require('../middleware/rateLimiter');
 const validators = require('../middleware/validators');
 const { COUNTRIES, DEFAULT_COUNTRY_CODE } = require('../utils/countries');
@@ -25,6 +25,9 @@ router.post('/employee/login', authLimiter, validators.loginEmployee, enforceTim
 // POST /api/auth/employee/code — retrieve your own code (phone + password)
 // Verifies a password, so it gets the same brute-force budget as login.
 router.post('/employee/code', authLimiter, validators.getEmployeeCode, authController.getEmployeeCode);
+
+// POST /api/auth/socket-token — short-lived token for the Socket.io handshake
+router.post('/socket-token', authenticateBoth, authController.socketToken);
 
 // PATCH /api/auth/merchant/password — merchant changes own password
 // authLimiter as well as auth: these endpoints check `currentPassword`, so on

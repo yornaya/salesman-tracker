@@ -24,8 +24,15 @@ export default function LocationPicker({ value, onChange, onAddressResolved }) {
   const mapContainer = useRef(null);
   const map = useRef(null);
   const marker = useRef(null);
+  // Kept fresh in an effect, not during render. The map's event handlers are
+  // bound once and need the latest onChange, but writing a ref while
+  // rendering is a side effect in the render phase: under concurrent
+  // rendering React may render a tree it never commits, and this would
+  // publish that discarded prop to handlers already running.
   const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);

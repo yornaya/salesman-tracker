@@ -10,7 +10,7 @@ import React from 'react';
 import { render, fireEvent, waitFor, screen } from '@testing-library/react-native';
 import { ThemeProvider } from '../src/context/ThemeContext';
 import OrderScreen from '../src/screens/OrderScreen';
-import { clientAPI, inventoryAPI, orderAPI } from '../src/services/api';
+import { clientAPI, catalogAPI, orderAPI } from '../src/services/api';
 
 // The first render in a React Native suite pays a one-off cost detecting host
 // component names and warming the transform cache — well past Jest's 5s default.
@@ -18,7 +18,7 @@ jest.setTimeout(30000);
 
 jest.mock('../src/services/api', () => ({
   clientAPI: { list: jest.fn() },
-  inventoryAPI: { list: jest.fn() },
+  catalogAPI: { list: jest.fn() },
   orderAPI: { placeOrder: jest.fn() },
 }));
 
@@ -51,7 +51,7 @@ async function selectClient(name = CLIENT.business_name) {
 beforeEach(() => {
   jest.clearAllMocks();
   clientAPI.list.mockResolvedValue({ data: { clients: [CLIENT] } });
-  inventoryAPI.list.mockResolvedValue({ data: { products: [] } });
+  catalogAPI.list.mockResolvedValue({ data: { items: [] } });
 });
 
 describe('client details popup', () => {

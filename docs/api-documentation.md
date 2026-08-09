@@ -10,6 +10,15 @@ All protected endpoints require a Bearer token in the `Authorization` header:
 Authorization: Bearer <token>
 ```
 
+The **Android app** sends this header directly, holding its token in the
+Android Keystore.
+
+The **merchant website** does not. Its token lives in an HttpOnly cookie that
+page JavaScript cannot read, and the browser calls the site's own
+`/api/backend/*` routes, which attach the header server-side. Every path and
+payload below is identical either way — only who adds the header differs. See
+[architecture-and-explanation.md](architecture-and-explanation.md) for why.
+
 ### Merchant Auth
 
 | Method | Endpoint                          | Auth      | Description                  |
@@ -17,7 +26,7 @@ Authorization: Bearer <token>
 | GET    | `/api/auth/countries`             | —         | Countries a merchant may register under |
 | POST   | `/api/auth/merchant/register`     | —         | Register a new merchant      |
 | POST   | `/api/auth/merchant/login`        | —         | Merchant login               |
-| PATCH  | `/api/auth/merchant/password`     | Merchant  | Change own password          |
+| PATCH  | `/api/auth/merchant/password`     | Merchant  | Change own password; returns a replacement token |
 
 ### Employee Auth
 
@@ -28,18 +37,24 @@ Authorization: Bearer <token>
 | PATCH  | `/api/auth/employee/password`     | Employee  | Change own password                  |
 | PUT    | `/api/auth/employee/profile`      | Employee  | Update own name / phone (not region) |
 
+### Sockets
+
+| Method | Endpoint                     | Auth                | Description                                  |
+|--------|------------------------------|---------------------|----------------------------------------------|
+| POST   | `/api/auth/socket-token`     | Merchant + Employee | 60-second token for the Socket.io handshake  |
+
 ### Employees
 
 | Method | Endpoint                                | Auth     | Description                     |
 |--------|-----------------------------------------|----------|---------------------------------|
-| POST   | `/api/employees`                        | Merchant | Create an employee              |
+| POST   | `/api/employees`                        | Merchant | Create an employee, optionally with a working area |
 | GET    | `/api/employees`                        | Merchant | List employees                  |
 | GET    | `/api/employees/locations`              | Merchant | Latest location per salesman    |
 | GET    | `/api/employees/:id`                    | Merchant | Get one employee                |
-| PUT    | `/api/employees/:id`                    | Merchant | Update name / phone / region    |
-| PATCH  | `/api/employees/:id/status`             | Merchant | Activate or suspend             |
+| PUT    | `/api/employees/:id`                    | Merchant | Update name / phone / region / geofence |
+| PATCH  | `/api/employees/:id/status`             | Merchant | Activate or suspend (suspending ends their sessions) |
 | DELETE | `/api/employees/:id`                    | Merchant | Delete an employee              |
-| POST   | `/api/employees/:id/reset-password`     | Merchant | Issue a new random password     |
+| POST   | `/api/employees/:id/reset-password`     | Merchant | Issue a new password and sign them out everywhere |
 
 ### Clients
 
@@ -52,7 +67,7 @@ Authorization: Bearer <token>
 | PATCH  | `/api/clients/:id/status`   | Merchant            | Archive or restore                |
 | DELETE | `/api/clients/:id`          | Merchant            | Delete (only when it has no orders) |
 
-### Inventory
+### Catalogue — Inventory
 
 | Method | Endpoint               | Auth                | Description        |
 |--------|------------------------|---------------------|--------------------|
@@ -62,28 +77,116 @@ Authorization: Bearer <token>
 | PUT    | `/api/inventory/:id`   | Merchant            | Update a product   |
 | DELETE | `/api/inventory/:id`   | Merchant            | Delete a product   |
 
+### Catalogue — Services
+
+Labour, not stock: a service can be sold any number of times.
+
+| Method | Endpoint                    | Auth                | Description         |
+|--------|-----------------------------|---------------------|---------------------|
+| GET    | `/api/services`             | Merchant + Employee | List services       |
+| GET    | `/api/services/:id`         | Merchant + Employee | Get one service     |
+| POST   | `/api/services`             | Merchant            | Create a service    |
+| PUT    | `/api/services/:id`         | Merchant            | Update a service    |
+| PATCH  | `/api/services/:id/status`  | Merchant            | Archive or restore  |
+| DELETE | `/api/services/:id`         | Merchant            | Delete a service    |
+
+### Catalogue — Bundles
+
+A kit of products and services sold together at a discount.
+
+| Method | Endpoint                    | Auth                | Description                   |
+|--------|-----------------------------|---------------------|-------------------------------|
+| GET    | `/api/bundles`              | Merchant + Employee | List bundles with pricing     |
+| GET    | `/api/bundles/:id`          | Merchant + Employee | One bundle with its components |
+| POST   | `/api/bundles`              | Merchant            | Create a bundle               |
+| PUT    | `/api/bundles/:id`          | Merchant            | Update a bundle               |
+| PATCH  | `/api/bundles/:id/status`   | Merchant            | Archive or restore            |
+| DELETE | `/api/bundles/:id`          | Merchant            | Delete a bundle               |
+
+### Catalogue — Combined
+
+| Method | Endpoint          | Auth                | Description                                   |
+|--------|-------------------|---------------------|-----------------------------------------------|
+| GET    | `/api/catalog`    | Merchant + Employee | Products, services and bundles in one read — what the app's order screen uses |
+
 ### Orders
 
 | Method | Endpoint                    | Auth                | Description                          |
 |--------|-----------------------------|---------------------|--------------------------------------|
-| POST   | `/api/orders`               | Employee            | Place an order                       |
+| POST   | `/api/orders`               | Employee            | Place an order (max 200 lines)       |
 | GET    | `/api/orders/my-orders`     | Employee            | List own orders                      |
 | GET    | `/api/orders/my-stats`      | Employee            | Own order counts and values          |
 | GET    | `/api/orders`               | Merchant            | List orders                          |
 | GET    | `/api/orders/stats`         | Merchant            | Order counts for the dashboard       |
-| GET    | `/api/orders/:id`           | Merchant + Employee | Order detail with status timeline     |
-| PATCH  | `/api/orders/:id/status`    | Merchant            | Change status (whitelisted)          |
+| GET    | `/api/orders/:id`           | Merchant + Employee | Order detail with status timeline    |
+| PATCH  | `/api/orders/:id/status`    | Merchant            | Change status (whitelisted); cancelling restocks |
 | PUT    | `/api/orders/:id`           | Merchant            | Edit a pending/confirmed order       |
 | DELETE | `/api/orders/:id`           | Merchant            | Delete a delivered/cancelled order   |
 
 ### Locations
 
-| Method | Endpoint                        | Auth                | Description                   |
-|--------|---------------------------------|---------------------|-------------------------------|
-| POST   | `/api/locations`                | Employee            | Report one location           |
-| POST   | `/api/locations/batch`          | Employee            | Report an offline batch       |
-| GET    | `/api/locations/recent`         | Merchant            | Recent pings across the team  |
-| GET    | `/api/locations/:employeeId`    | Merchant + Employee | Location history              |
+| Method | Endpoint                          | Auth                | Description                   |
+|--------|-----------------------------------|---------------------|-------------------------------|
+| POST   | `/api/locations`                  | Employee            | Report one location           |
+| POST   | `/api/locations/batch`            | Employee            | Report an offline batch (max 200) |
+| PATCH  | `/api/locations/tracking`         | Employee            | Start or stop tracking        |
+| GET    | `/api/locations/recent`           | Merchant            | Recent pings across the team  |
+| GET    | `/api/locations/summary`          | Merchant            | Per-salesman ping summary     |
+| GET    | `/api/locations/geofence-events`  | Merchant            | Working-area crossings        |
+| GET    | `/api/locations/:employeeId`      | Merchant + Employee | Location history              |
+
+### Audit
+
+| Method | Endpoint                | Auth     | Description                              |
+|--------|-------------------------|----------|------------------------------------------|
+| GET    | `/api/audit`            | Merchant | This merchant's audit trail, newest first |
+| GET    | `/api/audit/actions`    | Merchant | The action vocabulary, for a filter       |
+
+### Files
+
+| Method | Endpoint         | Auth      | Description                                       |
+|--------|------------------|-----------|---------------------------------------------------|
+| GET    | `/uploads/*`     | Signature | Storefront photo. The signature is in the URL, so an `<img>` tag needs no header — and it expires after 24 hours |
+
+---
+
+## Request limits
+
+| Limit | Value | Response when exceeded |
+|---|---|---|
+| JSON body | 256 KB | `413` |
+| Malformed JSON | — | `400` |
+| Order lines | 200 | `400` |
+| Line quantity | 1–100,000 | `400` |
+| Bundle components | 100 | `400` |
+| Location batch | 200 | `400` |
+| Remarks | 500 characters | `400` |
+| Uploaded image | 5 MB, JPEG (checked by magic bytes) | `400` |
+| Page size | clamped to 200 | — |
+
+## Rate limits
+
+| Scope | Limit | Keyed by |
+|---|---|---|
+| General API | 600 / 15 min | Verified account identity, falling back to IP |
+| Auth endpoints | 10 / 15 min | IP |
+| Per-account login | 5 free attempts, then 30 s doubling to 15 min | The account being targeted |
+
+A throttled login returns `429` with `code: "ACCOUNT_THROTTLED"`.
+
+## Error codes
+
+| `code` | Meaning |
+|---|---|
+| `NO_TOKEN` | No `Authorization` header |
+| `TOKEN_EXPIRED` | Valid signature, past its expiry |
+| `TOKEN_INVALID` | Bad signature or wrong role |
+| `TOKEN_REVOKED` | Password changed, reset, or account suspended since the token was issued |
+| `TOKEN_WRONG_SCOPE` | A socket token used on an HTTP route |
+| `ACCOUNT_NOT_FOUND` | The account behind the token no longer exists |
+| `ACCOUNT_SUSPENDED` | Salesman is suspended |
+| `ACCOUNT_THROTTLED` | Too many failed logins for this account |
+| `LINK_EXPIRED` / `LINK_MISMATCH` / `LINK_UNSIGNED` | Image URL problems |
 
 ---
 
@@ -449,23 +552,51 @@ Supports server-side pagination.
 **POST** `/api/orders`
 
 This endpoint **atomically** deducts inventory and creates the order with all
-items in a single database transaction. `unit_price` and `product_name` are
-snapshotted from the catalogue at the moment the order is placed.
+items in a single database transaction. `unit_price` and `item_name` are
+snapshotted from the catalogue at the moment the order is placed, so the line
+stays readable after a catalogue change.
 
 If any item has insufficient stock the whole transaction rolls back and the
 response is **400** with `Insufficient stock for "<product>". Available: N`.
 
 #### Request Body
 
+A line is a **product**, a **service** or a **bundle**. Use `kind` + `id`:
+
 ```json
 {
   "clientId": "uuid-of-a-client-in-the-merchants-book",
+  "remarks": "Deliver before noon",
   "items": [
-    { "productId": "uuid-1", "quantity": 10 },
-    { "productId": "uuid-2", "quantity": 5 }
+    { "kind": "product", "id": "uuid-1", "quantity": 10 },
+    { "kind": "service", "id": "uuid-2", "quantity": 1 },
+    { "kind": "bundle",  "id": "uuid-3", "quantity": 2 }
   ]
 }
 ```
+
+The original product-only shape is still accepted, so older app builds keep
+working:
+
+```json
+{ "items": [ { "productId": "uuid-1", "quantity": 10 } ] }
+```
+
+Only products move stock. A service has none; a bundle deducts stock for each
+product it contains, multiplied by the line quantity. A bundle line also
+snapshots its components into `order_item_components`, so the order still
+reads correctly after the bundle is edited or deleted.
+
+`remarks` is optional and capped at 500 characters.
+
+| Limit | Value |
+|---|---|
+| Lines per order | 200 |
+| Quantity per line | 1–100,000 |
+
+Both are rejected with **400**. The quantity ceiling exists because the column
+is an `INT`: without it, a large enough value overflowed into a 500 rather
+than a refusal.
 
 Salesmen cannot type client details. `clientId` must name an **active** client
 belonging to the salesman's own merchant; the lookup is merchant-scoped, so
@@ -1134,6 +1265,333 @@ on the next container rebuild.
 This is single-host storage. Running more than one backend replica needs object
 storage instead; `backend-server/src/utils/storage.js` is the only module that
 would change.
+
+---
+
+---
+
+## Socket Token
+
+**POST** `/api/auth/socket-token` — merchant or employee.
+
+A Socket.io handshake needs its credential in JavaScript, which is exactly what
+the merchant site's HttpOnly cookie prevents for the real token. This issues a
+narrow substitute instead.
+
+### Response (200)
+
+```json
+{ "token": "eyJhbGciOi..." }
+```
+
+Valid for **60 seconds**, and carries `scope: "socket"`. Every HTTP route
+refuses it with `401 TOKEN_WRONG_SCOPE`, and the Socket.io handshake refuses
+anything *without* the scope — so an ordinary access token cannot open a socket
+either. It carries the account's `tokenVersion`, so revocation still applies.
+
+### Handshake
+
+```js
+const socket = io(API_ORIGIN, { auth: { token } });
+socket.emit('join-merchant', merchantId);   // merchants only, own id only
+```
+
+Server events: `location:update`, `tracking:stopped`, `geofence:breach`,
+`geofence:returned`.
+
+---
+
+## Services
+
+### List Services
+
+**GET** `/api/services` — merchant or employee.
+
+Query: `page`, `limit`, `search`, `sortBy` (`service_name`, `category`,
+`price`, `last_updated`), `sortDir`. Employees only ever see active services.
+
+Results are always grouped by category — the grouping column leads the
+`ORDER BY`, and any other sort orders rows *within* their category.
+
+```json
+{
+  "services": [
+    {
+      "service_id": "uuid",
+      "service_name": "Laptop screen replacement",
+      "category": "Repair",
+      "description": "Includes panel fitting and testing",
+      "price": "2500.00",
+      "duration_minutes": 90,
+      "is_active": true
+    }
+  ],
+  "total": 12, "page": 1, "limit": 10, "totalPages": 2,
+  "sortBy": "service_name", "sortDir": "asc"
+}
+```
+
+### Create / Update Service
+
+**POST** `/api/services` · **PUT** `/api/services/:id` — merchant only.
+
+```json
+{
+  "serviceName": "Laptop screen replacement",
+  "category": "Repair",
+  "description": "Includes panel fitting and testing",
+  "price": 2500,
+  "durationMinutes": 90
+}
+```
+
+### Archive / Restore
+
+**PATCH** `/api/services/:id/status` — `{ "isActive": false }`.
+
+Archiving hides a service from salesmen while keeping order history intact.
+
+### Delete Service
+
+**DELETE** `/api/services/:id` — merchant only.
+
+| Code | Meaning |
+|------|---------|
+| 409  | The service is inside one or more bundles — the response names them |
+| 409  | The service appears on existing orders — archive it instead |
+
+---
+
+## Bundles
+
+### List Bundles
+
+**GET** `/api/bundles` — merchant or employee.
+
+Query: `page`, `limit`, `search`, `sortBy` (`bundle_name`, `category`,
+`price`, `buildable`), `sortDir`. Grouped by category like the rest of the
+catalogue.
+
+```json
+{
+  "bundles": [
+    {
+      "bundle_id": "uuid",
+      "bundle_name": "Office Starter PC",
+      "category": "Desktop",
+      "pricing_mode": "discount_percent",
+      "discount_percent": "10.00",
+      "list_price": "45000.00",
+      "price": "40500.00",
+      "buildable": 3,
+      "component_count": 5,
+      "is_active": true
+    }
+  ],
+  "total": 4, "page": 1, "limit": 10, "totalPages": 1
+}
+```
+
+`price` is derived from the components at read time, so changing a part's price
+changes every bundle containing it. `buildable` is how many complete bundles
+current stock allows — the minimum over its product components. Services do not
+limit it.
+
+Money is compared in integer paise, in SQL and in JavaScript alike, so sorting
+by price never disagrees with what is displayed.
+
+### Get One Bundle
+
+**GET** `/api/bundles/:id` — includes the component list.
+
+```json
+{
+  "bundle": {
+    "bundle_id": "uuid",
+    "bundle_name": "Office Starter PC",
+    "pricing_mode": "discount_percent",
+    "discount_percent": "10.00",
+    "list_price": "45000.00",
+    "price": "40500.00",
+    "components": [
+      { "kind": "product", "id": "uuid", "name": "Intel i5 CPU", "quantity": 1, "unitPrice": "18000.00" },
+      { "kind": "service", "id": "uuid", "name": "Assembly", "quantity": 1, "unitPrice": "1500.00" }
+    ]
+  }
+}
+```
+
+### Create / Update Bundle
+
+**POST** `/api/bundles` · **PUT** `/api/bundles/:id` — merchant only.
+
+```json
+{
+  "bundleName": "Office Starter PC",
+  "category": "Desktop",
+  "pricingMode": "discount_percent",
+  "discountPercent": 10,
+  "components": [
+    { "kind": "product", "id": "uuid-cpu", "quantity": 1 },
+    { "kind": "service", "id": "uuid-assembly", "quantity": 1 }
+  ]
+}
+```
+
+`pricingMode` is one of `discount_percent`, `discount_flat` or `fixed_price`,
+and the matching field (`discountPercent`, `discountFlat`, `fixedPrice`) must
+be present — a database constraint enforces the same pairing.
+
+| Limit | Value |
+|---|---|
+| Components | 1–100 |
+| Quantity per component | 1–100,000 |
+
+A component repeated in the same bundle is rejected with **400**.
+
+---
+
+## Combined Catalogue
+
+**GET** `/api/catalog` — merchant or employee.
+
+Everything sellable in one read, which is what the app's order screen uses
+instead of three requests.
+
+```json
+{
+  "products": [ { "id": "uuid", "kind": "product", "name": "...", "category": "...", "price": "...", "available": 12 } ],
+  "services": [ { "id": "uuid", "kind": "service", "name": "...", "category": "...", "price": "..." } ],
+  "bundles":  [ { "id": "uuid", "kind": "bundle",  "name": "...", "category": "...", "price": "...", "buildable": 3 } ]
+}
+```
+
+Employees see only active entries.
+
+---
+
+## Geofence Events
+
+**GET** `/api/locations/geofence-events` — merchant only.
+
+Every crossing out of a salesman's working area. Open events (still outside)
+have `returned_at: null`, and the dashboard uses them to keep a standing banner
+up rather than a toast that can be missed.
+
+```json
+{
+  "events": [
+    {
+      "event_id": "uuid",
+      "employee_id": "uuid",
+      "employee_name": "Rahul Sharma",
+      "latitude": "22.5726000",
+      "longitude": "88.3639000",
+      "distance_m": 2400,
+      "radius_m": 1000,
+      "started_at": "2026-08-09T04:10:00.000Z",
+      "returned_at": null
+    }
+  ]
+}
+```
+
+Detection uses a haversine distance with hysteresis and a re-alert throttle, so
+a salesman sitting on the boundary does not produce a stream of alerts.
+
+---
+
+## Tracking State
+
+**PATCH** `/api/locations/tracking` — employee only.
+
+```json
+{ "isTracking": true }
+```
+
+Tells the server the salesman has started or stopped reporting, so their pin
+leaves the merchant's map immediately rather than aging out.
+
+---
+
+## Audit Trail
+
+### List Entries
+
+**GET** `/api/audit` — merchant only.
+
+Query: `page`, `limit`, `action` (must be a known action), `entityId`.
+
+```json
+{
+  "entries": [
+    {
+      "audit_id": "uuid",
+      "actor_id": "uuid",
+      "actor_role": "merchant",
+      "actor_label": "Vérité Technology",
+      "action": "employee.reset_password",
+      "entity_type": "employee",
+      "entity_id": "uuid",
+      "entity_label": "Rahul Sharma",
+      "details": { "sessionsRevoked": true },
+      "created_at": "2026-08-09T04:12:00.000Z"
+    }
+  ],
+  "total": 37, "page": 1, "limit": 25, "totalPages": 2
+}
+```
+
+Scoped to the calling merchant. Salesmen have no access at all. `details` never
+contains a password, hash or token.
+
+An unknown `action` is rejected with **400** rather than silently returning
+everything.
+
+### Action Vocabulary
+
+**GET** `/api/audit/actions`
+
+```json
+{
+  "actions": [
+    "product.delete", "service.delete", "bundle.delete",
+    "client.delete", "client.archive", "client.restore",
+    "employee.create", "employee.delete", "employee.suspend",
+    "employee.activate", "employee.reset_password",
+    "order.delete", "merchant.password_change"
+  ]
+}
+```
+
+`merchant.password_reset` also appears, written by the operator script rather
+than by a request.
+
+---
+
+## Storefront Images
+
+**GET** `/uploads/<folder>/<name>.jpg?e=<expiry>&s=<signature>`
+
+Served by the API, not the merchant site. The signature is part of the URL, so
+an `<img>` tag needs no header — but it is bound to that exact path and expires
+after **24 hours**, so a copied link stops working rather than lasting forever.
+
+The URL comes back from the API as `imageUrl` on any client record; never
+construct one by hand.
+
+| Code | `code` | Meaning |
+|------|--------|---------|
+| 403  | `LINK_UNSIGNED` | No signature supplied |
+| 403  | `LINK_EXPIRED`  | Past its expiry |
+| 403  | `LINK_MISMATCH` | Signature does not match this path |
+| 404  | — | Signature valid, file gone |
+
+Responses carry `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex`,
+`Referrer-Policy: no-referrer` and `Cache-Control: private`.
+
+Under `STORAGE_DRIVER=s3` the bytes come from a bucket instead of local disk;
+the URL and its behaviour are identical.
 
 ---
 

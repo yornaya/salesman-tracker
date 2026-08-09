@@ -39,7 +39,8 @@
           "locationAlwaysAndWhenInUsePermission": "Allow Salesman App to use your location for merchant reporting.",
           "locationAlwaysPermission": "Allow Salesman App to track your location in the background."
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "extra": {
       "eas": {

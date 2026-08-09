@@ -1,11 +1,34 @@
 import axios from 'axios';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { getToken } from './authService';
 
 // ─── Configure your backend URL here ──────────────────────────────────
 // Uses environment variable or defaults to the emulator loopback for dev.
 // Release builds get this from the per-profile `env` block in eas.json —
 // EAS does NOT read a .env file.
 const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://10.0.2.2:5000/api';
+
+/**
+ * Refuse to ship a release that talks to the API over plain HTTP.
+ *
+ * Every request carries a seven-day bearer token. Over cleartext that token is
+ * readable by anything between the phone and the server — which, for salesmen
+ * working off café and customer Wi-Fi, is not a hypothetical.
+ *
+ * The default above is deliberately plain HTTP, because the emulator loopback
+ * has to be. That is exactly the risk: a release built with EXPO_PUBLIC_API_URL
+ * unset, or set to an http:// address by mistake, would silently fall back to
+ * it and leak tokens with no visible symptom. Failing at startup makes that
+ * misconfiguration impossible to miss, and impossible to ship.
+ *
+ * __DEV__ is false in any release build regardless of the eas.json profile, so
+ * this cannot be sidestepped by adding a new profile.
+ */
+if (!__DEV__ && !/^https:\/\//i.test(API_URL)) {
+  throw new Error(
+    `Refusing to start: EXPO_PUBLIC_API_URL must use https:// in a release build (got "${API_URL}"). ` +
+    'Set it in the build profile\'s env block in eas.json.'
+  );
+}
 
 const api = axios.create({
   baseURL: API_URL,
@@ -24,10 +47,15 @@ export function isNetworkError(error) {
   return !error?.response;
 }
 
-// Attach token from storage
+// Attach token from storage.
+//
+// Goes through authService rather than reading AsyncStorage directly: the
+// token lives in SecureStore now, and a second copy of the storage details
+// here would silently strip the Authorization header from every request the
+// moment the two disagreed.
 api.interceptors.request.use(async (config) => {
   try {
-    const token = await AsyncStorage.getItem('employee_token');
+    const token = await getToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -35,17 +63,38 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
+// Guards against logging out twice over. Logout itself makes requests, and
+// those requests can fail with the same 401 that started it.
+let loggingOut = false;
+
 // Handle 401 and 403 globally (force logout on auth errors)
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
-    if (error.response?.status === 401 || error.response?.status === 403) {
+    const status = error.response?.status;
+    const isAuthError = status === 401 || status === 403;
+
+    // Requests made *by* the logout path opt out: reporting "I have stopped
+    // tracking" must never be able to trigger a logout that reports it again.
+    const optedOut = error.config?.skipAuthLogout;
+
+    if (isAuthError && !optedOut && !loggingOut) {
       // Only the UI thread can meaningfully log the user out. In the headless
       // background task no callback is registered — clearing the token from
       // there left the app silently signed out with no explanation, so leave
       // storage alone and let the tracker stop itself instead.
       if (typeof global.logoutCallback === 'function') {
-        await global.logoutCallback();
+        loggingOut = true;
+        try {
+          await global.logoutCallback();
+        } catch (logoutErr) {
+          // A failure while logging out must not replace the error the caller
+          // is waiting on. This is how a rejected ExpoLocation call surfaced
+          // as "Failed to load order stats".
+          console.warn('Logout after an auth error failed:', logoutErr.message);
+        } finally {
+          loggingOut = false;
+        }
       }
     }
     return Promise.reject(error);
@@ -77,6 +126,13 @@ export const inventoryAPI = {
   list: (params) => api.get('/inventory', { params }),
 };
 
+// ─── Catalogue ─────────────────────────────────────────────────────────
+// Products, services and bundles in one already-priced list. One read rather
+// than three the app would immediately have to merge.
+export const catalogAPI = {
+  list: (params) => api.get('/catalog', { params }),
+};
+
 // ─── Orders ────────────────────────────────────────────────────────────
 export const orderAPI = {
   placeOrder: (data) => api.post('/orders', data),
@@ -101,7 +157,7 @@ export const locationAPI = {
   // Tells the merchant dashboard whether this salesman is out tracking, so a
   // stopped or logged-out salesman drops off the map instead of leaving a pin.
   setTracking: (isTracking) =>
-    api.patch('/locations/tracking', { isTracking }),
+    api.patch('/locations/tracking', { isTracking }, { skipAuthLogout: true }),
 };
 
 export default api;

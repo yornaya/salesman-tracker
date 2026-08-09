@@ -116,24 +116,59 @@ describe('GET /api/inventory sorting', () => {
     expect(res.body.sortDir).toBe('asc');
   });
 
-  // "Group by category" is category-then-name, so equal categories arrive
-  // contiguous and the page can draw one heading per run.
-  test('category groups, then orders by name within the group', async () => {
+  // Rows always sit under their category's banner, so there is no ordering of
+  // the table that "sort by category" could express — it is the grouping, not
+  // a column. Asking for it falls back to the default, still grouped.
+  test('category is not a sortable column', async () => {
     primeList();
-    await get('&sortBy=category&sortDir=asc');
+    const res = await get('&sortBy=category&sortDir=desc');
 
+    expect(res.body.sortBy).toBe('product_name');
+    // The direction asked for still applies — to the column it fell back to.
     expect(orderByClause()).toBe(
-      'LOWER(category) ASC NULLS LAST, LOWER(product_name) ASC, product_id'
+      'LOWER(category) ASC NULLS LAST, LOWER(product_name) DESC NULLS LAST, product_id'
     );
   });
 
-  test('reversing category keeps names ascending inside each group', async () => {
+  test('the default ordering is name within category', async () => {
     primeList();
-    await get('&sortBy=category&sortDir=desc');
+    await get('');
 
     expect(orderByClause()).toBe(
-      'LOWER(category) DESC NULLS LAST, LOWER(product_name) ASC, product_id'
+      'LOWER(category) ASC NULLS LAST, LOWER(product_name) ASC NULLS LAST, product_id'
     );
+  });
+
+  // Products are rendered in category sections. A section that is not
+  // contiguous cannot be rendered as a section, so category has to lead the
+  // ordering whatever the merchant sorted by.
+  test.each(['price', 'stock', 'last_updated', 'product_name'])(
+    'keeps category leading when sorting by %s',
+    async (sortBy) => {
+      primeList();
+      await get(`&sortBy=${sortBy}&sortDir=desc`);
+
+      expect(orderByClause()).toMatch(/^LOWER\(category\) ASC NULLS LAST,/);
+    }
+  );
+
+  test('the grouping column stays ascending even when the sort is descending', async () => {
+    primeList();
+    await get('&sortBy=price&sortDir=desc');
+
+    const clause = orderByClause();
+    // The direction belongs to the chosen column, not to the sections.
+    expect(clause).toContain('LOWER(category) ASC');
+    expect(clause).toContain('price DESC');
+  });
+
+  test('the grouping column appears exactly once', async () => {
+    primeList();
+    await get('&sortBy=price&sortDir=desc');
+
+    // Named twice it would order by category, then by price, then by category
+    // again — harmless but a sign the group and the sort had been conflated.
+    expect(orderByClause().match(/LOWER\(category\)/g)).toHaveLength(1);
   });
 
   test('an unlisted column falls back to the default and says so', async () => {
@@ -234,6 +269,21 @@ describe('GET /api/orders sorting', () => {
     expect(clause).toContain('COALESCE');
   });
 
+  // Services and bundles are sectioned by category like products are.
+  test.each([
+    ['/api/services', 'price'],
+    ['/api/services', 'duration'],
+    ['/api/bundles', 'last_updated'],
+  ])('%s keeps category leading when sorting by %s', async (path, sortBy) => {
+    primeList();
+    const res = await request(app)
+      .get(`${path}?page=1&limit=10&sortBy=${sortBy}&sortDir=desc`)
+      .set(...AUTH);
+
+    expect(res.status).toBe(200);
+    expect(orderByClause()).toMatch(/^LOWER\(category\) ASC NULLS LAST,/);
+  });
+
   test('order_id is not sortable', async () => {
     primeList();
     const res = await get('&sortBy=order_id&sortDir=asc');
@@ -257,6 +307,40 @@ describe('GET /api/orders sorting', () => {
     expect(orderByClause()).toMatch(/, o\.order_id$/);
   });
 });
+
+  // Neither of these is a stored column: price is the contents put through the
+  // bundle's pricing rule, buildable is the least any component's stock
+  // allows. Sorting them on the page would only reorder the rows already
+  // loaded, so both are correlated subqueries.
+  test('sorts bundles by their computed price', async () => {
+    primeList();
+    await request(app)
+      .get('/api/bundles?page=1&limit=10&sortBy=price&sortDir=desc')
+      .set(...AUTH);
+
+    const clause = orderByClause();
+    // Every pricing mode has to be represented, or bundles priced one way
+    // would sort against a figure they never charge.
+    expect(clause).toContain("WHEN 'fixed_price'");
+    expect(clause).toContain("WHEN 'discount_flat'");
+    expect(clause).toContain('discount_percent');
+    expect(clause).toMatch(/^LOWER\(category\) ASC NULLS LAST,/);
+  });
+
+  test('sorts bundles by how many can be built', async () => {
+    primeList();
+    await request(app)
+      .get('/api/bundles?page=1&limit=10&sortBy=buildable&sortDir=desc')
+      .set(...AUTH);
+
+    const clause = orderByClause();
+    expect(clause).toContain('MIN(inv.quantity_available / bc.quantity)');
+    // Products only — labour never runs out, so a labour-only bundle yields
+    // NULL here and NULLS LAST files it at the bottom rather than treating it
+    // as none left.
+    expect(clause).toContain("bc.item_kind = 'product'");
+    expect(clause).toContain('NULLS LAST');
+  });
 
 // =========================================================================
 //  CLIENTS

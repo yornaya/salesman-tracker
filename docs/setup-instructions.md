@@ -169,9 +169,46 @@ cp .env.example .env
 
 ```env
 DATABASE_URL=postgresql://postgres:password@localhost:5432/salesman_tracker
-JWT_SECRET=your-secret-key-change-in-production
+JWT_SECRET=paste-a-real-random-value-here
 PORT=5000
 ```
+
+Generate a real secret rather than typing one:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+```
+
+In production the server validates this at startup and **refuses to boot** if
+`JWT_SECRET` is missing, under 32 characters, or one of the example values
+shipped in this repository. In development it falls back to a known value and
+warns.
+
+Optional, all with sensible defaults: `JWT_EXPIRES_IN` (`7d`), `CORS_ORIGIN`
+(production denies all origins if unset), `UPLOAD_DIR`, and the storage
+variables below.
+
+### Storefront photo storage
+
+`STORAGE_DRIVER=local` (the default) keeps photos on disk under
+`UPLOAD_DIR`. That is correct for a single backend host and wrong the moment
+there are two — each replica would hold a different subset and 404 the rest.
+
+For more than one replica, point it at any S3-compatible bucket:
+
+```env
+STORAGE_DRIVER=s3
+S3_BUCKET=storefront-photos
+S3_ACCESS_KEY_ID=...
+S3_SECRET_ACCESS_KEY=...
+S3_REGION=auto           # a real region for AWS
+S3_ENDPOINT=             # required for R2, B2 and MinIO; omit for AWS
+S3_FORCE_PATH_STYLE=true # required for MinIO and R2; omit for AWS
+```
+
+**Keep the bucket private.** Photos are served through the API so an expiring
+signature stays the only way in; a public bucket would hand out permanent URLs
+again.
 
 ### Start:
 
@@ -206,10 +243,27 @@ NEXT_PUBLIC_API_URL=http://localhost:5000/api
 NEXT_PUBLIC_MAPBOX_TOKEN=your-mapbox-token
 ```
 
+`NEXT_PUBLIC_API_URL` is the address **as the browser sees it** — it is used
+for image URLs and the Socket.io connection.
+
+The dashboard itself does not call the API directly. It posts to this app own
+routes under `/api/backend/*`, which attach the credential server-side from an
+HttpOnly cookie, so the token never reaches page JavaScript. Those routes run
+on the Next server, which may need a different address:
+
+```env
+# Only when the two are not on the same host — under Docker, "localhost:5000"
+# inside the frontend container is the frontend container.
+API_INTERNAL_URL=http://backend:5000/api
+```
+
+It defaults to `NEXT_PUBLIC_API_URL`, which is correct for local development.
+
 ### Start:
 
 ```bash
 npm run dev
+npm run lint    # eslint . — Next 16 removed `next lint`
 ```
 
 Open `http://localhost:3000` in your browser.
@@ -296,6 +350,67 @@ The backend uses **Socket.io** for real-time location updates.
 ---
 
 ## Troubleshooting
+
+### A merchant has forgotten their password
+
+There is no self-service recovery for merchants and no tier above them. Use the
+operator script, from wherever the server runs:
+
+```bash
+docker compose exec backend node scripts/reset-merchant-password.js --list
+docker compose exec backend node scripts/reset-merchant-password.js --email owner@shop.com
+```
+
+It prints a passphrase once, ends every session for that account, clears any
+login throttle, and records itself in the audit trail.
+
+### Another PostgreSQL is answering on port 5432
+
+If host-run tooling reports a schema that looks impossibly out of date — a
+missing column that clearly exists, or no `_migrations` table — a second
+PostgreSQL is probably installed on the machine and winning `localhost:5432`
+against the Docker one.
+
+The reset script names the database, address, port and version it actually
+reached, so the mismatch is visible rather than surfacing as a confusing SQL
+error. Either stop the native service, or move the container's port mapping and
+point `DATABASE_URL` at the new one.
+
+### Login says "Too many failed attempts"
+
+Per-account backoff, not a lock: five attempts are free, then the wait doubles
+from 30 seconds to a 15-minute ceiling and expires on its own. The correct
+password is refused during the wait too, otherwise the backoff would be trivial
+to walk through. Resetting the password via the script clears it immediately.
+
+### "This password has appeared in N known data breaches"
+
+New passwords are checked against Have I Been Pwned. Only the first five
+characters of the password's SHA-1 hash leave the process, and the check fails
+open — if their service is unreachable the password is accepted on length
+alone. Choose a different password; there is no override.
+
+### The dashboard bounces to /login immediately
+
+The session cookie is HttpOnly and `SameSite=Strict`, set by the Next server on
+its own origin. It will not be sent if the site is reached on a different
+origin from the one it was issued for — check that `NEXT_PUBLIC_API_URL` and
+the address in the browser bar agree, and that `API_INTERNAL_URL` points
+somewhere the Next server can actually reach.
+
+### Images show as broken
+
+Storefront photo URLs are signed and expire after 24 hours. Always use the
+`imageUrl` the API returns rather than constructing a path; a `403` with
+`LINK_EXPIRED` simply means the page has been open longer than a day and a
+refresh will re-sign it.
+
+### Android release build refuses to start
+
+By design, if `EXPO_PUBLIC_API_URL` is not `https://`. Every request carries a
+seven-day bearer token and salesmen work off café Wi-Fi, so a release built
+without that variable would silently fall back to the emulator loopback and
+leak tokens. Set it in the profile's `env` block in `eas.json`.
 
 ### "ECONNREFUSED" on database connection
 - Ensure PostgreSQL is running

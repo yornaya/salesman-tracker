@@ -11,7 +11,9 @@ const jwt = require('jsonwebtoken');
 const env = require('./config/env');
 const { pool, runMigrations } = require('./config/db');
 const { apiLimiter } = require('./middleware/rateLimiter');
-const { UPLOAD_ROOT } = require('./utils/storage');
+const storage = require('./utils/storage');
+const { verifyUrl } = require('./utils/signedUpload');
+const { SOCKET_SCOPE } = require('./utils/jwtHelper');
 
 // ─── Route imports ─────────────────────────────────────────────────────
 const authRoutes = require('./routes/authRoutes');
@@ -19,7 +21,11 @@ const employeeRoutes = require('./routes/employeeRoutes');
 const inventoryRoutes = require('./routes/inventoryRoutes');
 const orderRoutes = require('./routes/orderRoutes');
 const clientRoutes = require('./routes/clientRoutes');
+const serviceRoutes = require('./routes/serviceRoutes');
+const bundleRoutes = require('./routes/bundleRoutes');
+const catalogRoutes = require('./routes/catalogRoutes');
 const locationRoutes = require('./routes/locationRoutes');
+const auditRoutes = require('./routes/auditRoutes');
 
 const app = express();
 const server = http.createServer(app);
@@ -64,7 +70,15 @@ io.use((socket, next) => {
   }
   try {
     const decoded = jwt.verify(token, env.JWT_SECRET);
-    socket.user = decoded; // { id, role }
+
+    // Only a token minted for this purpose. Accepting a full access token here
+    // too would let a page keep using one it should never have had, and would
+    // leave no reason for the short-lived one to exist.
+    if (decoded.scope !== SOCKET_SCOPE) {
+      return next(new Error('A socket token is required.'));
+    }
+
+    socket.user = decoded; // { id, role, scope }
     next();
   } catch {
     return next(new Error('Invalid or expired token.'));
@@ -98,7 +112,10 @@ app.use(helmet());
 app.use(cors(corsOptions));
 // Use 'combined' format in production for structured logs, 'dev' in development
 app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
-app.use(express.json({ limit: '10mb' }));
+// 10mb was inherited and is far past anything this API accepts as JSON:
+// the largest body is an order, now capped at 200 items. Storefront
+// photos arrive as multipart and are bounded separately by multer.
+app.use(express.json({ limit: '256kb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Apply rate limiting to all API routes
@@ -108,21 +125,66 @@ app.use('/api/', apiLimiter);
 // Served statically because an <img> tag cannot carry an Authorization
 // header. Filenames are 32 random hex characters (see utils/storage), so a
 // URL cannot be derived from a client id or business name.
-// crossOriginResourcePolicy is relaxed because the dashboard and the API are
-// on different origins in this setup; helmet's default would block the load.
-app.use(
-  '/uploads',
-  express.static(UPLOAD_ROOT, {
-    maxAge: '7d',
-    // Never let a stray upload be interpreted as markup or script.
-    setHeaders: (res) => {
-      res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Disposition', 'inline');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    },
-  })
-);
+//
+// Unguessability alone made every URL permanent, though: one leaked link
+// worked forever, for anyone. Each URL now carries an expiring signature
+// checked here, before a single byte is read — so a copy taken today stops
+// working tomorrow, while an <img> tag still needs no header.
+//
+// Read through the storage layer rather than express.static, so the same
+// route serves local disk and an S3 bucket identically. Keeping the bytes
+// behind this handler is also what keeps the signature meaningful: served
+// straight from a bucket, the URLs would be permanent again.
+// `/uploads/*`, not Express 5's `/uploads/*splat` — this is Express 4, where
+// the named form would match the literal text "splat" and nothing else.
+app.get('/uploads/*', async (req, res) => {
+  // req.path is already URL-decoded and normalised by Express, and the
+  // signature covers exactly this string — a traversal attempt changes the
+  // path and therefore fails the check rather than escaping the root.
+  const relativePath = req.path.replace(/^\/uploads\/+/, '');
+  const { valid, reason } = verifyUrl(relativePath, req.query.e, req.query.s);
+
+  if (!valid) {
+    // 403 rather than 404: the file may well exist, and saying so costs
+    // nothing when the filename was unguessable to begin with.
+    return res
+      .status(403)
+      .json({ error: 'This image link has expired.', code: `LINK_${String(reason).toUpperCase()}` });
+  }
+
+  let file;
+  try {
+    file = await storage.read(relativePath);
+  } catch (err) {
+    console.error('Failed to read upload:', relativePath, err.message);
+    return res.status(500).json({ error: 'Could not load this image.' });
+  }
+
+  if (!file) return res.status(404).json({ error: 'Image not found.' });
+
+  // Never let a stray upload be interpreted as markup or script.
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', 'inline');
+  // Relaxed because the dashboard and the API are on different origins here;
+  // helmet's default would block the load.
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  // A leaked link should not become a search result.
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noimageindex');
+  // The URL carries its own signature; keep it out of anyone's Referer.
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  // Private, so a shared proxy never serves one viewer's image to another,
+  // and never past the life of the link that fetched it.
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  if (file.length != null) res.setHeader('Content-Length', file.length);
+
+  file.stream.on('error', (err) => {
+    console.error('Upload stream failed:', relativePath, err.message);
+    // Headers are already out by now; ending the response is all that is left.
+    res.destroy();
+  });
+  file.stream.pipe(res);
+});
 
 // ─── Health check ──────────────────────────────────────────────────────
 app.get('/api/health', async (req, res) => {
@@ -151,7 +213,13 @@ app.use('/api/employees', employeeRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/clients', clientRoutes);
+app.use('/api/services', serviceRoutes);
+app.use('/api/bundles', bundleRoutes);
+// One read of everything sellable, for the salesman app's order screen.
+app.use('/api/catalog', catalogRoutes);
 app.use('/api/locations', locationRoutes);
+// What the merchant did, and when.
+app.use('/api/audit', auditRoutes);
 
 // ─── 404 handler ───────────────────────────────────────────────────────
 app.use((req, res) => {
@@ -160,6 +228,18 @@ app.use((req, res) => {
 
 // ─── Global error handler ──────────────────────────────────────────────
 app.use((err, req, res, _next) => {
+  // body-parser rejects a malformed or oversized body before any route runs,
+  // and tags the error with the status it wants. Those are the client's
+  // mistake, not ours: answering 500 both misreports the cause and buries a
+  // real crash under a stream of self-inflicted "unhandled error" logs.
+  const status = err.status || err.statusCode;
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large.' });
+  }
+  if (status === 400 && err.type) {
+    return res.status(400).json({ error: 'Malformed request body.' });
+  }
+
   console.error('🔥 Unhandled error:', err);
   res.status(500).json({ error: 'Internal server error.' });
 });
